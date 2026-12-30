@@ -3,12 +3,16 @@ from __future__ import annotations
 import asyncio
 import time
 from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
 import httpx
 
 from app.config import settings
+
+# Set per company by the pipeline; lets the live page show each signal the moment it lands.
+on_signal: ContextVar[Callable[[SignalResult], None] | None] = ContextVar("on_signal", default=None)
 
 
 @dataclass
@@ -37,6 +41,8 @@ async def guarded(
     except Exception as e:  # noqa: BLE001 - one bad site must not stop the run
         res = SignalResult(source, method, ok=False, error=f"{type(e).__name__}: {str(e)[:300]}")
     res.duration_ms = int((time.monotonic() - t0) * 1000)
+    if (hook := on_signal.get()) is not None:
+        hook(res)
     return res
 
 
@@ -58,3 +64,18 @@ async def get_json(client: httpx.AsyncClient, url: str, **kw: Any) -> Any:
         r.raise_for_status()
         return r.json()
     return None
+
+
+def is_informative(row: dict[str, Any]) -> bool:
+    """A call that succeeded but found nothing is not evidence, so it must not raise confidence."""
+    if not row["ok"]:
+        return False
+    d = row.get("data") or {}
+    checks = {
+        "homepage": lambda: bool(d.get("text_excerpt") or d.get("description")),
+        "careers": lambda: bool(d.get("job_count") or d.get("says_no_openings")),
+        "news": lambda: bool(d.get("headlines")),
+        "hn": lambda: bool(d.get("stories_last_2y")),
+        "github": lambda: bool(d.get("public_repos")),
+    }
+    return checks.get(row["source"], lambda: bool(d))()

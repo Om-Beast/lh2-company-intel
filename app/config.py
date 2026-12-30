@@ -28,18 +28,24 @@ class Settings:
     sheet_tab: str = field(default_factory=lambda: _env("SHEET_TAB", "Companies"))
     google_sa_json: str = field(default_factory=lambda: _env("GOOGLE_SERVICE_ACCOUNT_JSON"))
 
-    # LLM providers: tried in this order, the next one takes over on errors or rate limits
-    llm_providers: list[str] = field(
-        default_factory=lambda: [p.strip() for p in _env("LLM_PROVIDERS", "groq,gemini").split(",") if p.strip()]
+    # "provider:model" in order of preference. Free quotas are per model, so each entry is a separate budget.
+    llm_chain: list[str] = field(
+        default_factory=lambda: [
+            p.strip()
+            for p in _env(
+                "LLM_CHAIN", "groq:openai/gpt-oss-120b,gemini:gemini-3.8-flash,groq:qwen/qwen3.8-27b"
+            ).split(",")
+            if p.strip()
+        ]
     )
     groq_api_key: str = field(default_factory=lambda: _env("GROQ_API_KEY"))
-    groq_model: str = field(default_factory=lambda: _env("GROQ_MODEL", "openai/gpt-oss-120b"))
     gemini_api_key: str = field(default_factory=lambda: _env("GEMINI_API_KEY"))
-    gemini_model: str = field(default_factory=lambda: _env("GEMINI_MODEL", "gemini-flash-latest"))
     prompt_version: str = field(default_factory=lambda: _env("PROMPT_VERSION", "v2"))
 
     # Pipeline behaviour
-    max_companies_per_run: int = field(default_factory=lambda: _int("MAX_COMPANIES_PER_RUN", 10))
+    max_companies_per_run: int = field(default_factory=lambda: _int("MAX_COMPANIES_PER_RUN", 30))
+    batch_size: int = field(default_factory=lambda: _int("BATCH_SIZE", 6))
+    max_run_minutes: int = field(default_factory=lambda: _int("MAX_RUN_MINUTES", 20))
     concurrency: int = field(default_factory=lambda: _int("CONCURRENCY", 3))
     recheck_days: int = field(default_factory=lambda: _int("RECHECK_DAYS", 7))
     page_timeout_ms: int = field(default_factory=lambda: _int("PAGE_TIMEOUT_MS", 20000))
@@ -49,6 +55,8 @@ class Settings:
 
     # API + triggering
     api_key: str = field(default_factory=lambda: _env("API_KEY"))
+    submits_per_hour: int = field(default_factory=lambda: _int("SUBMITS_PER_HOUR", 20))  # public "try it" box
+    allow_private_hosts: bool = field(default_factory=lambda: _env("ALLOW_PRIVATE_HOSTS") == "1")  # local tests only
     github_repo: str = field(default_factory=lambda: _env("GITHUB_REPO"))  # e.g. Om-Beast/lh2-company-intel
     github_dispatch_token: str = field(default_factory=lambda: _env("GITHUB_DISPATCH_TOKEN"))
     github_token: str = field(default_factory=lambda: _env("GITHUB_TOKEN"))  # optional, raises GitHub API limits

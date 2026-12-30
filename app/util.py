@@ -1,9 +1,24 @@
 from __future__ import annotations
 
+import hashlib
+import ipaddress
 import re
 from urllib.parse import urlparse
 
 _BAD_HOSTS = {"linkedin.com", "facebook.com", "twitter.com", "x.com", "instagram.com", "wikipedia.org", "crunchbase.com"}
+
+
+def is_public_host(host: str) -> bool:
+    """The Sheet and the try-it box are open to others, so never let a row point the browser at a private address."""
+    try:
+        return ipaddress.ip_address(host).is_global
+    except ValueError:
+        return "." in host and not host.endswith((".local", ".internal", ".localhost"))
+
+
+def input_hash(company: str, website: str) -> str:
+    """Fingerprint of what the human typed. If it changes, the old verdict no longer describes the row."""
+    return hashlib.sha256(f"{company.strip().lower()}|{website.strip().lower()}".encode()).hexdigest()[:10]
 
 
 def normalize_url(raw: str | None) -> str | None:
@@ -15,9 +30,15 @@ def normalize_url(raw: str | None) -> str | None:
         return None
     if not re.match(r"^https?://", raw, re.I):
         raw = "https://" + raw
-    p = urlparse(raw)
+    try:
+        p = urlparse(raw)
+        _ = p.port
+    except ValueError:
+        return None
     host = (p.hostname or "").lower()
-    if not host or "." not in host or " " in host:
+    from app.config import settings
+
+    if not host or " " in host or not (is_public_host(host) or settings.allow_private_hosts):
         return None
     port = f":{p.port}" if p.port and p.port not in (80, 443) else ""
     return f"{p.scheme.lower()}://{host}{port}"

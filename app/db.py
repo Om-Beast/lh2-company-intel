@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import time
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from typing import Any
@@ -22,8 +23,8 @@ from sqlalchemy import (
     UniqueConstraint,
     create_engine,
     func,
+    inspect,
     select,
-    text,
     update,
 )
 from sqlalchemy.engine import Connection, Engine
@@ -93,8 +94,12 @@ verdicts = Table(
     Column("confidence_cap", Float),
     Column("summary", Text),
     Column("data_assets", JSON),
+    Column("data_type", String(60)),
     Column("evidence", JSON),
     Column("counter_evidence", JSON),
+    Column("gaps", JSON),
+    Column("rejected", JSON),  # claims the code refused, with the reason
+    Column("cap_reason", Text),
     Column("risks", JSON),
     Column("follow_up_question", Text),
     Column("contact_role", String(120)),
@@ -104,6 +109,37 @@ verdicts = Table(
     Column("prompt_version", String(20)),
     Column("created_at", DateTime(timezone=True), default=utcnow),
     UniqueConstraint("company_id", "run_id", name="uq_verdict_per_run"),
+)
+
+# What the live page shows while a company is being worked on.
+events = Table(
+    "events",
+    metadata,
+    Column("id", Integer, primary_key=True),
+    Column("run_id", Integer, index=True),
+    Column("row_id", String(40), index=True),
+    Column("company", String(255)),
+    Column("stage", String(40), nullable=False),
+    Column("ok", Boolean, default=True),
+    Column("detail", Text),
+    Column("at", DateTime(timezone=True), default=utcnow),
+)
+
+submissions = Table(
+    "submissions",
+    metadata,
+    Column("id", Integer, primary_key=True),
+    Column("row_id", String(40), nullable=False),
+    Column("company", String(255), nullable=False),
+    Column("at", Float, nullable=False),
+)
+
+leases = Table(
+    "leases",
+    metadata,
+    Column("name", String(40), primary_key=True),
+    Column("owner", String(40), nullable=False),
+    Column("expires_at", Float, nullable=False),
 )
 
 _engine: Engine | None = None
@@ -122,11 +158,26 @@ def get_engine(url: str | None = None) -> Engine:
     if _engine is None or _engine_url != url:
         kwargs: dict[str, Any] = {"pool_pre_ping": True}
         if url.startswith("sqlite"):
-            kwargs["connect_args"] = {"check_same_thread": False}
+            kwargs["connect_args"] = {"check_same_thread": False, "timeout": 15}
+        else:
+            # Neon's default URL goes through a transaction pooler, where prepared statements can go missing.
+            kwargs["connect_args"] = {"prepare_threshold": None}
         _engine = create_engine(url, **kwargs)
         _engine_url = url
         metadata.create_all(_engine)
+        _add_missing_columns(_engine)
     return _engine
+
+
+def _add_missing_columns(engine: Engine) -> None:
+    """create_all never touches an existing table. New columns here are always nullable, so adding them is safe."""
+    have = inspect(engine)
+    for table in metadata.sorted_tables:
+        names = {c["name"] for c in have.get_columns(table.name)}
+        for col in table.columns:
+            if col.name not in names:
+                with engine.begin() as conn:
+                    conn.exec_driver_sql(f"ALTER TABLE {table.name} ADD COLUMN {col.name} {col.type.compile(engine.dialect)}")
 
 
 def reset_engine() -> None:
@@ -151,26 +202,69 @@ def _insert(conn: Connection, table: Table):
     return insert(table)
 
 
-# ---------- locking: two runs must never process the same rows at once ----------
+# ---------- one run at a time ----------
+# A lease row, not pg_advisory_lock. An advisory lock belongs to a session, but a pooler hands out a
+# different session per transaction, and Neon ends sessions that sit idle in a transaction for 5 minutes.
+# A lease also frees itself if the runner dies.
 
-LOCK_ID = 774211
+LEASE_SECONDS = 180
 
 
-@contextlib.contextmanager
-def run_lock() -> Iterator[bool]:
-    """Postgres advisory lock. Yields False if another run holds it. SQLite: always True."""
-    engine = get_engine()
-    if engine.dialect.name != "postgresql":
-        yield True
-        return
-    with engine.connect() as conn:
-        got = conn.execute(text("SELECT pg_try_advisory_lock(:id)"), {"id": LOCK_ID}).scalar()
-        try:
-            yield bool(got)
-        finally:
-            if got:
-                conn.execute(text("SELECT pg_advisory_unlock(:id)"), {"id": LOCK_ID})
-                conn.commit()
+def take_lease(owner: str, name: str = "pipeline") -> bool:
+    """Take or renew the lease. False if someone else holds a live one."""
+    now = time.time()
+    with connect() as conn:
+        stmt = _insert(conn, leases).values(name=name, owner=owner, expires_at=now + LEASE_SECONDS)
+        conn.execute(stmt.on_conflict_do_update(
+            index_elements=["name"], set_={"owner": owner, "expires_at": now + LEASE_SECONDS},
+            where=(leases.c.expires_at < now) | (leases.c.owner == owner)))
+        return conn.execute(select(leases.c.owner).where(leases.c.name == name)).scalar() == owner
+
+
+def drop_lease(owner: str, name: str = "pipeline") -> None:
+    with connect() as conn:
+        conn.execute(leases.delete().where(leases.c.name == name, leases.c.owner == owner))
+
+
+def close_dead_runs(keep: int) -> None:
+    """Runs still marked running although we hold the lease were killed midway."""
+    with connect() as conn:
+        conn.execute(update(runs).where(runs.c.status == "running", runs.c.id != keep)
+                     .values(status="failed", finished_at=utcnow(), notes=["runner stopped before finishing"]))
+
+
+# ---------- live progress and public submissions ----------
+
+
+def emit(run_id: int | None, row_id: str, company: str, stage: str, detail: str = "", ok: bool = True) -> None:
+    with connect() as conn:
+        conn.execute(events.insert().values(run_id=run_id, row_id=row_id, company=company, stage=stage, detail=detail[:300], ok=ok))
+
+
+def row_events(row_id: str) -> list[dict]:
+    with connect() as conn:
+        return [dict(r) for r in conn.execute(select(events).where(events.c.row_id == row_id).order_by(events.c.id)).mappings()]
+
+
+def recent_events(limit: int = 14) -> list[dict]:
+    with connect() as conn:
+        rows = conn.execute(select(events).order_by(events.c.id.desc()).limit(limit)).mappings()
+        return [dict(r) for r in rows]
+
+
+def submissions_since(ts: float) -> list[dict]:
+    with connect() as conn:
+        return [dict(r) for r in conn.execute(select(submissions).where(submissions.c.at > ts)).mappings()]
+
+
+def add_submission(row_id: str, company: str) -> None:
+    with connect() as conn:
+        conn.execute(submissions.insert().values(row_id=row_id, company=company, at=time.time()))
+
+
+def key_for_row(row_id: str) -> str | None:
+    with connect() as conn:
+        return conn.execute(select(companies.c.key).where(companies.c.sheet_row_id == row_id)).scalar()
 
 
 # ---------- writes ----------
@@ -228,6 +322,13 @@ def previous_signals(conn: Connection, company_id: int, before_run: int) -> dict
     return {r["source"]: dict(r) for r in rows}
 
 
+def previous_fit(conn: Connection, company_id: int, before_run: int) -> str | None:
+    return conn.execute(
+        select(verdicts.c.fit).where(verdicts.c.company_id == company_id, verdicts.c.run_id < before_run)
+        .order_by(verdicts.c.id.desc()).limit(1)
+    ).scalar()
+
+
 def latest_verdicts() -> list[dict]:
     with connect() as conn:
         sub = (
@@ -238,7 +339,8 @@ def latest_verdicts() -> list[dict]:
         q = (
             select(companies, verdicts.c.fit, verdicts.c.confidence, verdicts.c.summary, verdicts.c.created_at.label("judged_at"),
                    verdicts.c.data_assets, verdicts.c.follow_up_question, verdicts.c.contact_role, verdicts.c.run_id,
-                   verdicts.c.scores, verdicts.c.changes)
+                   verdicts.c.scores, verdicts.c.changes, verdicts.c.data_type, verdicts.c.evidence,
+                   verdicts.c.counter_evidence, verdicts.c.rejected, verdicts.c.model)
             .join(sub, sub.c.company_id == companies.c.id)
             .join(verdicts, verdicts.c.id == sub.c.vid)
             .order_by(verdicts.c.confidence.desc())
@@ -294,24 +396,8 @@ def run_detail(run_id: int) -> dict | None:
         return {"run": dict(r), "signals": [dict(x) for x in rows]}
 
 
-def last_run_started_at() -> datetime | None:
+def find_judged(name: str, domain: str | None) -> str | None:
+    """Key of a company that already has a verdict, by domain if given, else by exact name."""
+    match = companies.c.key == domain if domain else func.lower(companies.c.name) == name.lower()
     with connect() as conn:
-        return conn.execute(select(func.max(runs.c.started_at))).scalar()
-
-
-def signal_health(limit_runs: int = 20) -> dict[str, dict[str, int]]:
-    """Per source: how many of the recent signals succeeded."""
-    with connect() as conn:
-        recent = select(runs.c.id).order_by(runs.c.id.desc()).limit(limit_runs).subquery()
-        q = (
-            select(signals.c.source, signals.c.ok, func.count().label("n"))
-            .where(signals.c.run_id.in_(select(recent.c.id)))
-            .group_by(signals.c.source, signals.c.ok)
-        )
-        out: dict[str, dict[str, int]] = {}
-        for r in conn.execute(q).mappings():
-            d = out.setdefault(r["source"], {"ok": 0, "total": 0})
-            d["total"] += r["n"]
-            if r["ok"]:
-                d["ok"] += r["n"]
-        return out
+        return conn.execute(select(companies.c.key).join(verdicts, verdicts.c.company_id == companies.c.id).where(match).limit(1)).scalar()

@@ -8,10 +8,12 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+import time
 from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from typing import Any
 
 import httpx
@@ -19,12 +21,12 @@ import httpx
 from app import db
 from app.changes import detect_changes
 from app.config import settings
-from app.judge import LLMError, judge
-from app.sheets import PICKUP_STATUSES, SheetLike, SheetRow, new_row_id, open_sheet
+from app.judge import LLMError, Pool, judge
+from app.sheets import SheetLike, SheetRow, new_row_id, open_sheet, write_by_id
 from app.signals import SIGNAL_IDS, web
 from app.signals import browser as bsig
-from app.signals.base import SignalResult, guarded, http_client
-from app.util import clip, company_key, normalize_domain, normalize_url
+from app.signals.base import SignalResult, guarded, http_client, is_informative, on_signal
+from app.util import clip, company_key, input_hash, normalize_domain, normalize_url
 
 log = logging.getLogger("pipeline")
 
@@ -98,149 +100,168 @@ class RunStats:
 
 
 def _fmt_claims(claims: list, urls: dict[str, str]) -> str:
-    lines = []
-    for c in claims:
-        u = urls.get(c.signal)
-        lines.append(f"• {c.claim} [{c.signal}]" + (f" {u}" if u else ""))
-    return "\n".join(lines)
+    return "\n".join(f"• {c.claim} [{c.signal}] “{clip(c.quote, 120)}” {urls.get(c.signal, '')}".rstrip() for c in claims)
 
 
-def _needs_run(row: SheetRow, now: datetime) -> bool:
+def needs_run(row: SheetRow, now: datetime) -> bool:
     if not row.company:
         return False
-    if row.status in PICKUP_STATUSES:
+    if not row.status.startswith("done"):  # new, queued, error, pending_llm, duplicate, or left "running" by a crash
         return True
+    if row.values.get("input_hash") != input_hash(row.company, row.website):
+        return True  # someone changed the company or website after it was judged
     try:
-        last = datetime.fromisoformat(row.values.get("last_run", "").replace("Z", "+00:00"))
-        return now - last > timedelta(days=settings.recheck_days)
-    except ValueError:
-        return False
+        return now - datetime.fromisoformat(row.values.get("last_run", "")) > timedelta(days=settings.recheck_days)
+    except (ValueError, TypeError):
+        return True
 
 
-async def process_row(row: SheetRow, run_id: int, collect: Collector, client: httpx.AsyncClient,
-                      stats: RunStats, prompt_version: str | None = None) -> dict[str, str]:
-    now_iso = datetime.now(UTC).replace(microsecond=0).isoformat()
-    base = {"last_run": now_iso, "row_id": row.row_id}
+async def process_row(row: SheetRow, run_id: int, collect: Collector, client: httpx.AsyncClient, stats: RunStats,
+                      pool: Pool, prompt_version: str | None = None) -> dict[str, str]:
+    """One company, start to finish. Never raises: a failure becomes this row's status."""
+    base = {"last_run": datetime.now(UTC).replace(microsecond=0).isoformat()}
+    say = partial(db.emit, run_id, row.row_id, row.company)
+
+    def signal_landed(r: SignalResult) -> None:
+        found = is_informative(r.to_row())
+        detail = f"{r.duration_ms / 1000:.1f}s" if found else ("nothing found" if r.ok else clip(r.error, 120))
+        say(r.source, detail, ok=found)
+
     try:
+        say("started")
+        on_signal.set(signal_landed)
         website, results = await collect(row.company, normalize_url(row.website))
-        key = company_key(row.company, website)
-        rows = [r.to_row() for r in results]
+        key, rows = company_key(row.company, website), [r.to_row() for r in results]
         with db.connect() as conn:
             cid = db.upsert_company(conn, key, row.company, website, row.row_id)
-            prev = db.previous_signals(conn, cid, run_id)
+            prev, prev_fit = db.previous_signals(conn, cid, run_id), db.previous_fit(conn, cid, run_id)
             db.save_signals(conn, cid, run_id, rows)
-            prev_v = conn.execute(
-                db.select(db.verdicts.c.fit).where(db.verdicts.c.company_id == cid, db.verdicts.c.run_id < run_id)
-                .order_by(db.verdicts.c.id.desc()).limit(1)
-            ).scalar()
-
+        say("stored", f"{len(rows)} signals saved")
         try:
-            jr = await judge(client, row.company, website, rows, prompt_version)
+            say("judging")
+            jr = await judge(client, row.company, website, rows, prompt_version, pool)
         except LLMError as e:
             stats.failed += 1
-            stats.notes.append(f"{row.company}: LLM unavailable ({str(e)[:120]})")
-            return {**base, "status": "pending_llm", "why": "Signals saved; the LLM was rate-limited. Next run finishes it."}
+            stats.notes.append(f"{row.company}: no LLM available ({clip(str(e), 140)})")
+            say("waiting", "every free model is over its limit; the next run retries", ok=False)
+            return {**base, "status": "pending_llm", "why": "Signals are saved. The LLM limits were hit, so the next run retries."}
 
         stats.llm_calls += jr.calls
         stats.llm_tokens += jr.tokens
         v = jr.verdict
-        now_by_src = {r["source"]: r for r in rows}
-        changes = detect_changes(prev, now_by_src, prev_v, v.fit)
+        changes = detect_changes(prev, {r["source"]: r for r in rows}, prev_fit, v.fit)
         with db.connect() as conn:
             db.save_verdict(conn, cid, run_id, {
                 "fit": v.fit, "confidence": v.confidence, "llm_confidence": jr.llm_confidence, "confidence_cap": jr.cap,
-                "summary": v.summary, "data_assets": v.likely_data_assets,
-                "evidence": [c.model_dump() for c in v.evidence],
-                "counter_evidence": [c.model_dump() for c in v.counter_evidence],
-                "risks": v.risks, "follow_up_question": v.follow_up_question, "contact_role": v.contact_role,
-                "scores": v.scores,
-                "changes": changes, "model": jr.model, "prompt_version": prompt_version or settings.prompt_version,
-            })
-        urls = {SIGNAL_IDS[r["source"]]: r["url"] for r in rows if r["ok"] and r.get("url")}
-        ok_n = sum(r["ok"] for r in rows)
+                "cap_reason": jr.cap_reason, "summary": v.summary, "data_type": v.data_type, "data_assets": v.likely_data_assets,
+                "evidence": [c.model_dump() for c in v.evidence], "counter_evidence": [c.model_dump() for c in v.counter_evidence],
+                "rejected": jr.rejected, "gaps": v.gaps, "risks": v.risks, "follow_up_question": v.follow_up_question,
+                "contact_role": v.contact_role[:120], "scores": v.scores, "changes": changes, "model": jr.model,
+                "prompt_version": prompt_version or settings.prompt_version})
+        kept = len(v.evidence) + len(v.counter_evidence)
+        say("checked", f"{kept} claims kept, {len(jr.rejected)} rejected")
         stats.succeeded += 1
+        urls = {SIGNAL_IDS[r["source"]]: r["url"] for r in rows if r["ok"] and r.get("url")}
+        cell = row.website or website or ""
+        against = f"\n\nAgainst:\n{_fmt_claims(v.counter_evidence, urls)}" if v.counter_evidence else ""
         return {
-            **base,
-            "website": website or row.website,
-            "status": "done" if website else "done (website not found)",
-            "fit": v.fit,
-            "confidence": f"{v.confidence:.2f}  ({ok_n}/{len(rows)} signals)",
-            "scores": " · ".join(f"{k.replace('_', ' ')} {n}/5" for k, n in v.scores.items()),
-            "likely_data_assets": "\n".join(f"• {a}" for a in v.likely_data_assets),
-            "why": v.summary,
-            "evidence": _fmt_claims(v.evidence, urls)
-            + ("\n\nAgainst:\n" + _fmt_claims(v.counter_evidence, urls) if v.counter_evidence else ""),
-            "follow_up_question": v.follow_up_question,
-            "contact_role": v.contact_role,
-            "what_changed": "; ".join(changes),
-        }
-    except Exception as e:  # noqa: BLE001 - isolate the failure to this row
-        log.exception("row %s failed", row.row_number)
+            **base, "website": cell, "input_hash": input_hash(row.company, cell),
+            "status": "done" if website else "done (no website found)", "fit": v.fit, "confidence": f"{v.confidence:.2f}",
+            "why": v.summary, "data_type": v.data_type, "likely_data_assets": "\n".join(f"• {a}" for a in v.likely_data_assets),
+            "follow_up_question": v.follow_up_question, "contact_role": v.contact_role,
+            "evidence": _fmt_claims(v.evidence, urls) + against, "gaps": "\n".join(f"• {g}" for g in v.gaps),
+            "scores": " · ".join(f"{k} {n}/5" for k, n in v.scores.items()), "what_changed": "; ".join(changes)}
+    except Exception as e:  # noqa: BLE001 - one company must never stop the others
+        log.exception("%s failed", row.company)
         stats.failed += 1
-        stats.notes.append(f"{row.company}: {type(e).__name__}: {str(e)[:160]}")
-        return {**base, "status": f"error: {type(e).__name__}: {str(e)[:120]}"}
+        stats.notes.append(f"{row.company}: {type(e).__name__}: {clip(str(e), 160)}")
+        say("error", f"{type(e).__name__}: {clip(str(e), 160)}", ok=False)
+        return {**base, "status": f"error: {type(e).__name__}: {clip(str(e), 120)}"}
+
+
+def plan(sheet: SheetLike, finished: set[tuple[str, str]], run_id: int | None = None) -> list[SheetRow]:
+    """Read the Sheet fresh, give new rows an id, mark duplicates, return the rows that need work."""
+    rows, now = [r for r in sheet.read_rows() if r.company], datetime.now(UTC)
+    updates: dict[int, dict[str, str]] = {}
+    ids: set[str] = set()
+    for r in rows:
+        if not r.row_id or r.row_id in ids:  # new row, or a copy-pasted one that carried its id along
+            r.values.update(row_id=new_row_id(), input_hash="")
+            updates[r.row_number] = {"row_id": r.row_id, "input_hash": ""}
+        ids.add(r.row_id)
+
+    def key(r: SheetRow) -> str:
+        return company_key(r.company, normalize_url(r.website))
+
+    todo_rows = [r for r in rows if needs_run(r, now)]
+    owner = {key(r): r.row_number for r in reversed(rows) if r not in todo_rows}
+    todo = []
+    for r in todo_rows:
+        first = owner.setdefault(key(r), r.row_number)
+        if first != r.row_number:
+            if r.status != (label := f"duplicate of row {first}"):
+                updates.setdefault(r.row_number, {})["status"] = label
+                db.emit(run_id, r.row_id, r.company, "duplicate", f"already in row {first}", ok=False)
+        elif (r.row_id, input_hash(r.company, r.website)) not in finished:
+            todo.append(r)
+    sheet.write_rows(updates)
+    return todo
 
 
 async def run_pipeline(trigger: str = "manual", sheet: SheetLike | None = None, collect: Collector | None = None,
                        max_companies: int | None = None, prompt_version: str | None = None) -> dict[str, Any]:
-    with db.run_lock() as got:
-        if not got:
-            rid = db.start_run(trigger)
-            db.finish_run(rid, "skipped", notes=["another run was in progress"])
-            return {"run_id": rid, "status": "skipped"}
-        rid = db.start_run(trigger)
-        stats = RunStats()
-        try:
-            sheet = sheet or open_sheet()
-            rows = sheet.read_rows()
-            now = datetime.now(UTC)
+    owner, stats = new_row_id(), RunStats()
+    rid = db.start_run(trigger)
+    if not db.take_lease(owner):
+        db.finish_run(rid, "skipped", notes=["another run is busy; it re-reads the Sheet before it stops"])
+        return {"run_id": rid, "status": "skipped", **stats.__dict__}
+    db.close_dead_runs(keep=rid)
+    limit, stop_at = max_companies or settings.max_companies_per_run, time.monotonic() + settings.max_run_minutes * 60
+    write_lock, finished = asyncio.Lock(), set()
 
-            first: dict[int, dict[str, str]] = {}
-            for r in rows:
-                if r.company and not r.row_id:
-                    r.values["row_id"] = new_row_id()
-                    first.setdefault(r.row_number, {})["row_id"] = r.row_id
+    async def heartbeat() -> None:
+        while True:
+            await asyncio.sleep(db.LEASE_SECONDS / 3)
+            db.take_lease(owner)
 
-            seen: dict[str, int] = {}
-            todo: list[SheetRow] = []
-            for r in rows:
-                if not _needs_run(r, now):
-                    if r.company:
-                        seen.setdefault(company_key(r.company, normalize_url(r.website)), r.row_number)
-                    continue
-                k = company_key(r.company, normalize_url(r.website))
-                if k in seen and seen[k] != r.row_number:
-                    first.setdefault(r.row_number, {})["status"] = f"duplicate of row {seen[k]}"
-                    continue
-                seen[k] = r.row_number
-                todo.append(r)
-            todo = todo[: max_companies or settings.max_companies_per_run]
-            for r in todo:
-                first.setdefault(r.row_number, {})["status"] = "running"
-            sheet.write_rows(first)
+    beat = asyncio.create_task(heartbeat())
+    try:
+        sheet = sheet or await asyncio.to_thread(open_sheet)
+        pool = Pool(settings.llm_chain)
+        async with AsyncExitStack() as stack:
+            client = await stack.enter_async_context(http_client())
+            sem = asyncio.Semaphore(settings.concurrency)
 
-            async with AsyncExitStack() as stack:
-                client = await stack.enter_async_context(http_client())
+            async def one(r: SheetRow) -> None:
+                async with sem:
+                    cols = await process_row(r, rid, collect, client, stats, pool, prompt_version)
+                async with write_lock:  # write each verdict as it lands, not at the end of the run
+                    written = await asyncio.to_thread(write_by_id, sheet, r, cols)
+                if written and cols["status"].startswith("done"):
+                    db.emit(rid, r.row_id, r.company, "done", cols["fit"])
+
+            # Keep draining until a fresh read finds nothing new, so rows added mid-run are not left waiting.
+            while stats.processed < limit and time.monotonic() < stop_at:
+                batch = plan(sheet, finished, rid)[: min(settings.batch_size, limit - stats.processed)]
+                if not batch:
+                    break
                 if collect is None:
                     browser = await stack.enter_async_context(bsig.Browser()) if settings.use_browser else None
                     collect = make_collector(browser, client)
-                sem = asyncio.Semaphore(settings.concurrency)
-
-                async def one(r: SheetRow) -> tuple[int, dict[str, str]]:
-                    async with sem:
-                        return r.row_number, await process_row(r, rid, collect, client, stats, prompt_version)
-
-                results = dict(await asyncio.gather(*(one(r) for r in todo)))
-            stats.processed = len(todo)
-            sheet.write_rows(results)
-            db.finish_run(rid, "done", processed=stats.processed, succeeded=stats.succeeded, failed=stats.failed,
-                          llm_calls=stats.llm_calls, llm_tokens=stats.llm_tokens, notes=stats.notes)
-            return {"run_id": rid, "status": "done", **stats.__dict__, "rows": results}
-        except Exception as e:
-            log.exception("run failed")
-            db.finish_run(rid, "failed", processed=stats.processed, succeeded=stats.succeeded, failed=stats.failed,
-                          notes=stats.notes + [f"run error: {type(e).__name__}: {str(e)[:200]}"])
-            raise
+                sheet.write_rows({r.row_number: {"status": "running"} for r in batch})
+                finished |= {(r.row_id, input_hash(r.company, r.website)) for r in batch}
+                await asyncio.gather(*(one(r) for r in batch))
+                stats.processed += len(batch)
+        db.finish_run(rid, "done", **stats.__dict__)
+        return {"run_id": rid, "status": "done", **stats.__dict__}
+    except Exception as e:
+        log.exception("run failed")
+        stats.notes.append(f"run error: {type(e).__name__}: {clip(str(e), 200)}")
+        db.finish_run(rid, "failed", **stats.__dict__)
+        raise
+    finally:
+        beat.cancel()
+        db.drop_lease(owner)
 
 
 def main() -> None:

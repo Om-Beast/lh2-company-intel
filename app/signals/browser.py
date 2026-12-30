@@ -20,12 +20,11 @@ from app.signals.base import SignalResult, get_json
 from app.util import clip
 
 VERTICAL_KEYWORDS: dict[str, list[str]] = {
-    "coding": ["developer", "api", "sdk", "open source", "devops", "code", "github", "engineering platform", "cloud"],
-    "healthcare": ["patient", "clinic", "hospital", "doctor", "health", "diagnos", "medical", "pharma", "care"],
-    "finance": ["loan", "lending", "payment", "credit", "insurance", "invest", "bank", "wealth", "tax", "accounting", "invoice"],
+    "code": ["developer", "api", "sdk", "open source", "devops", "code", "github", "engineering platform", "cloud"],
+    "medical": ["patient", "clinic", "hospital", "doctor", "health", "diagnos", "medical", "pharma", "care"],
+    "finance_legal": ["contract", "legal", "compliance", "loan", "lending", "payment", "credit", "insurance", "invest", "bank", "wealth", "tax", "accounting", "invoice"],
     "audio": ["voice", "call", "audio", "speech", "podcast", "music", "contact center", "ivr"],
-    "workflows": ["workflow", "automation", "crm", "erp", "dashboard", "saas", "operations", "back office"],
-    "legal": ["legal", "contract", "compliance", "law firm"],
+    "company_ops": ["workflow", "automation", "crm", "erp", "dashboard", "saas", "operations", "back office"],
 }
 
 BOT_WALL = re.compile(r"(verify you are human|are you a robot|captcha|access denied|attention required)", re.I)
@@ -132,6 +131,8 @@ async def homepage(browser: Browser, url: str) -> SignalResult:
         return SignalResult("homepage", "browser", False, url, error=f"HTTP {info['status']}")
     if len(text) < 200 and BOT_WALL.search(text + info.get("title", "")):
         return SignalResult("homepage", "browser", False, url, error="bot check shown; not bypassed by design")
+    if len(text.strip()) < 40 and not info.get("description"):
+        return SignalResult("homepage", "browser", False, url, error="page rendered empty")
     links = info.get("links", [])
     years = [int(y) for y in re.findall(r"(?:©|copyright)\s*(?:20\d\d\s*[-–]\s*)?(20\d\d)", text, re.I)]
     interesting = {

@@ -1,220 +1,149 @@
-# LH2 data-partner intelligence agent
+# Data-partner agent
 
-A pipeline that takes companies from a Google Sheet, collects public signals about each one
-(one of them through a real headless browser), stores everything in Postgres, asks an LLM for a
-**grounded data-partnership verdict**, and writes it back to the Sheet. It runs on a schedule,
-on demand through an API, or seconds after someone adds a row.
+Put a company in a Google Sheet. The agent reads public evidence about it, decides whether it holds private data that LH2 AI Labs could license, and writes back the call, the evidence and the first question to ask.
 
-**Live app:** `https://<your-app>.onrender.com` · **Sheet:** `<link>` · **Demo video:** `<link>`
-
-> **Try it:** add a company name (website optional) to a new row in the Sheet. Within a couple of
-> minutes the row fills in with a fit, a confidence, the likely data assets, the evidence behind the call
-> and the first question to ask on a call. The live dashboard shows the same verdicts plus every signal,
-> and `/brief` turns them into a ranked call list a founder can act on.
-
----
-
-## 1. What "fit" means here
-
-LH2 AI Labs licenses proprietary data from companies (codebases, clinical records, financial
-documents) and turns it into post-training data and RL environments for frontier AI labs. Its GTM
-team calls founders and CTOs to find companies holding valuable data. So I built this agent as a
-**prospecting tool for that team**, and defined fit from LH2's side:
-
-> **Fit = how likely the company owns proprietary, licensable data that LH2 can turn into training
-> data, and how reachable a data partnership is.**
-
-The LLM scores five factors, and may only use the collected signals to do it:
-
-| Factor | What raises it |
+| | |
 |---|---|
-| Vertical | Core business in coding, healthcare, finance, audio/voice, or computer-use workflows |
-| Data depth | Years operating, product scale, users, engineering team size, open roles |
-| Rights | The company owns its data (own platform) rather than holding its clients' data |
-| Openness | Cost pressure or layoffs, interest in AI, a need for non-dilutive revenue |
-| Reachability | Indian startup or mid-size company with visible founders, rather than a giant |
+| Live app | TODO |
+| Google Sheet (anyone can edit) | TODO |
+| Demo video | TODO |
 
-| Fit | Meaning |
+**Try it:** type a company into the box on the live app, or add a row to the Sheet. You can watch every step. A new row takes about TODO minutes, most of it GitHub starting a machine for the browser. The app is on a free host, so its first page load can take a minute.
+
+## What "fit" means
+
+I defined fit from LH2's side. LH2 licenses records from the institutions that created them, and its site says a record ships only if it traces to an owner who signed for it. So the question is not "is this a good company?" but:
+
+> **Does this company hold private records, in one of LH2's five verticals, that it has the right to license?**
+
+| Factor (1 to 5) | What it asks |
 |---|---|
-| strong | In an LH2 vertical, several years of its own product data, likely owns the rights |
-| moderate | Right vertical but thin data or unclear rights, or rich own data outside the core verticals |
-| weak | Little proprietary data (media site, agency, reseller, tiny company), or the data is its clients' |
-| unknown | Too few signals to judge. The agent never guesses |
+| Vertical | Does the core business produce code, company operations, medical, audio, or finance and legal records? |
+| Depth | How many years, users and people are behind the archive? |
+| Scarcity | Is it private? A published article scores 1, because a crawler already has it. |
+| Rights | Could this company itself sign? Low if the records belong to its clients or users. |
+| Reach | Can a founder's office get to the person who decides? |
 
-Health and finance data need de-identification. That is listed as a **risk**, not a reason for a lower fit.
+**Strong** needs vertical 4+, depth 3+, scarcity 3+ and rights 3+. **Moderate** means private data exists but one of those is weak. **Weak** means the data is public, thin or someone else's. **Unknown** means there was not enough evidence, and the agent says so.
 
-Each verdict also gives **likely data assets** (e.g. "~6 years of SME ledger entries"), a
-**follow-up question** that would most change the verdict, and **who to contact first**.
+A hospital chain and a hospital software vendor both "have medical data". This rubric separates them, because only one can sign for it.
 
-## 2. Architecture
+## How it works
 
 ```mermaid
 flowchart LR
-  S[Google Sheet<br/>company, website] -->|service account| P
-  AS[Apps Script<br/>on edit] -->|POST /api/hooks/sheet| API
-  API[FastAPI on Render<br/>dashboard + API] -->|repository_dispatch| GH
-  CRON[GitHub cron<br/>every 3 h] --> GH
-  GH[GitHub Actions<br/>runs the Docker image] --> P[Pipeline]
-  P --> B[Playwright Chromium<br/>homepage, careers]
-  P --> H[HTTP APIs<br/>Wikipedia/Wikidata, News, HN, GitHub]
-  P --> DB[(Neon Postgres<br/>companies, runs, signals, verdicts)]
-  P --> L[LLM judge<br/>Groq → Gemini fallback]
-  L --> G[Grounding rules in code]
-  G --> DB
-  P -->|batch write| S
-  API --> DB
+  Sheet[Google Sheet] --> P
+  App[Live app on Render] -->|adds a row| Sheet
+  App -->|repository_dispatch| GH
+  Cron[Every 3 hours] --> GH[GitHub Actions]
+  GH --> P[Pipeline]
+  P --> B[Chromium: homepage, careers]
+  P --> H[Wikipedia, News, Hacker News, GitHub]
+  B --> DB[(Neon Postgres)]
+  H --> DB
+  DB --> L[LLM]
+  L --> C[Code checks every claim]
+  C --> DB
+  C --> Sheet
 ```
 
-**One Docker image, two entrypoints.** The same image serves the API on Render
-(`uvicorn app.main:app`) and runs the pipeline on GitHub Actions (`python -m app.pipeline`).
-`POST /api/run` doesn't run the pipeline inside the web server: it asks GitHub to start the same job
-the schedule starts. So "scheduled" and "on demand" go through exactly one code path, and the
-browser runs where there is enough memory for it (more on this below).
+One Docker image does both jobs. On Render it serves the app. On GitHub Actions it runs the pipeline, because Chromium needs more memory than a free web host gives.
 
-### Pipeline steps
-
-1. **Read the Sheet.** Columns are found by header name. New rows get a stable `row_id`.
-   A row is picked up when its status is empty, `queued`, `rerun`, `error` or `pending_llm`, or when
-   its last run is older than `RECHECK_DAYS` (7). New rows need no restart: every run reads the Sheet fresh.
-2. **De-duplicate.** Each company's identity is its normalized domain (`www.Acme.com/careers` → `acme.com`).
-   A second row for the same company is marked `duplicate of row N`.
-3. **Collect signals** (in parallel, each with its own timeout; one failing never stops the others).
-4. **Store** every signal (ok or failed, with its error and timing) in Postgres.
-5. **Judge** with the LLM, then apply the grounding rules in code.
-6. **Detect changes** since the last run, in code (exact, not LLM-written).
-7. **Batch-write** the results back to the Sheet (two batched writes per run: "running", then the results),
-   far below the Sheets API quota.
-
-### Signals
-
-| Id | Signal | Method | What it gives |
-|---|---|---|---|
-| S1 | Homepage | **Playwright** (headless Chromium) | Rendered title, description, headings, text, vertical keywords, B2B/AI hints, links to careers/GitHub/docs |
-| S2 | Careers | **Playwright**, then the public Greenhouse/Lever/Ashby job API if the page uses one | Open roles, titles, roles by team |
-| S3 | Knowledge | Wikipedia + Wikidata APIs | Summary, founded year, employees, industry, HQ, official website |
-| S4 | News | Google News RSS (India) | Latest headlines, with funding/layoff/AI/privacy flags |
-| S5 | Tech community | Hacker News (Algolia API) | Stories about the company in the last 2 years |
-| S6 | GitHub | GitHub API, from the link on the company's own site | Public repos, stars, languages |
-
-Why a real browser for S1 and S2: most startup sites are React or Next.js apps, so a plain HTTP
-GET returns an empty shell, and careers pages often load their jobs with JavaScript. Images, fonts
-and media are blocked to keep it fast. Public pages only: no logins, and a bot check is recorded as
-a failed signal, never bypassed.
-
-If a row has no website, the agent takes it from Wikidata, or from a web search, and writes it back.
-
-## 3. Grounded judgment
-
-The LLM proposes, the code decides. After every LLM reply:
-
-- **Claims must cite a signal that exists and succeeded.** Claims citing a failed or made-up signal are deleted.
-- **Confidence is capped by evidence:** `confidence = min(LLM confidence, cap)`, where the cap depends on how
-  many independent signals worked (1 → 0.30, 2 → 0.50, 3 → 0.65, 4 → 0.80, 5 → 0.90, 6 → 0.95).
-- A verdict citing fewer than 2 distinct signals is capped at 0.45. With no supporting evidence, at 0.30.
-- **Fewer than 2 working signals → `unknown`, and the LLM is not called at all** (saves free quota, no guessing).
-- The prompt asks for **counter-evidence** every time, so each verdict shows what argues against it.
-- The LLM also scores each of the five factors 1–5. If it labels a company `strong` while its own scores
-  say the vertical, data depth or rights are weak, the code keeps the label but caps confidence at 0.50 and
-  adds a risk: "verify on the call". The Sheet shows the scores, so any reader can see why a call was made.
-
-The dashboard shows both numbers for every company (what the LLM said, and the cap), so you can see
-the rules working. All of this is unit-tested (`tests/test_judge.py`).
-
-## 4. Surviving failure
-
-| What goes wrong | What happens |
+| Task | Where |
 |---|---|
-| A site is down, slow or blocks bots | That signal is stored as failed with the reason; the others continue; confidence drops |
-| A company crashes in any step | Only that row becomes `error: …`; every other row finishes |
-| LLM rate limit (429) | Retries with backoff, then falls back Groq → Gemini; if both fail the row is `pending_llm` and the next run finishes it (signals are already saved) |
-| Two runs at once | Postgres advisory lock + GitHub `concurrency` group: the second waits or skips |
-| Same run twice / rerun | Companies are unique by domain, signals and verdicts unique per run, Sheet rows updated in place by `row_id`. No duplicates; history is kept per run |
-| Run crashes midway | Rows left as `running` are picked up again by the next run |
+| 1. Source | `app/sheets.py`. Every run reads the Sheet fresh, and reads it again before it stops. |
+| 2. Enrich | `app/signals/`. Six signals. The homepage and careers page use Playwright. |
+| 3. Persist | `app/db.py`. Runs, signals, verdicts and every step, in Postgres. |
+| 4. Judge | `app/judge.py` |
+| 5. Sync back | `write_by_id` in `app/sheets.py`, with a service account |
+| 6. Run itself | Cron, plus `POST /api/run`, plus the box on the live app |
+| 7. Ship | `Dockerfile`, `render.yaml` |
+| 8. GitHub | `ci.yml` on every push, `pipeline.yml` with no clicks |
 
-Each of these has a test in `tests/test_pipeline.py` and runs in CI.
+## Why you can trust a verdict
 
-## 5. Running it
+The LLM has to attach an exact quote to every claim. Then plain code, not another LLM, checks each one:
 
-### Sheet setup
-1. Create a Google Cloud project, enable the **Google Sheets API**, create a **service account** and a JSON key.
-2. Create a Sheet with `company` and `website` in row 1, and share it with the service-account email as **Editor**.
-   The pipeline adds its own output columns.
+1. Did the cited signal actually find something?
+2. Is the quote really in the stored text?
+3. Is every number in the claim in that text?
 
-### GitHub secrets (Settings → Secrets → Actions)
-`DATABASE_URL` (Neon), `SHEET_ID`, `GOOGLE_SERVICE_ACCOUNT_JSON` (the key file's JSON), `GROQ_API_KEY`, `GEMINI_API_KEY`.
+A claim that fails is refused, saved with the reason, and shown blacked out on the company page. If many fail, confidence drops. If no supporting claim survives, the verdict becomes unknown.
 
-### Render
-New → Web Service → this repo (Docker), free plan. Environment: `DATABASE_URL`, `API_KEY` (any long random
-string), `GITHUB_REPO` (`owner/repo`), `GITHUB_DISPATCH_TOKEN` (fine-grained token for this repo with
-Contents: read & write), `USE_BROWSER=0`.
+Confidence also has a ceiling based on how many signals found something: 2 signals 0.50, 3 signals 0.65, 4 signals 0.80. A search that worked but found nothing does not count. The page always shows what the model said, what the ceiling was, and why.
 
-### Instant trigger (optional)
-Extensions → Apps Script → paste `apps_script/Code.gs`, set Script properties `APP_URL` and `API_KEY`,
-run `installTrigger()` once.
+**What this does not catch:** a real quote with a wrong conclusion drawn from it. That is why the quote is shown next to the claim, so a person can disagree.
 
-### Local
-```bash
-cp .env.example .env        # fill in the values
-pip install -r requirements-dev.txt && playwright install chromium
-python -m app.pipeline --trigger manual
-uvicorn app.main:app --reload   # dashboard on http://localhost:8000
-pytest -q                       # 30 tests, no network or keys needed
-```
-Or with Docker and a local Postgres: `docker compose up --build`, then `docker compose run --rm pipeline`.
+Website text is treated as data. If a page contains text aimed at AI tools, the verdict is flagged and capped at 0.40.
 
-### API
-| Method | Path | |
+## When things go wrong
+
+| Problem | What happens |
+|---|---|
+| Site is down, slow, empty or shows a bot check | That signal is stored as failed with the reason. The others carry on. Bot checks are never bypassed. |
+| One company crashes | Only its row shows `error`, and the next run retries it. |
+| LLM limit reached | It moves to another free model. If all are used up, the row is `pending_llm` and the next run retries it. |
+| Two runs at once | A lease in Postgres lets one work. If that machine dies, the lease expires after 3 minutes. |
+| Someone sorts, edits or deletes rows mid-run | Results are matched by row id at the moment of writing. An edited row is judged again. |
+| The same company twice | Matched by domain and marked `duplicate of row N`. |
+
+Each of these has a test. There are 70, and CI runs them on SQLite and on real Postgres.
+
+### What broke in my first version
+
+All its tests passed, and it was still wrong. I wrote failing tests for what this README promised and found:
+
+- Results were written by row number, so sorting the Sheet during a run put a verdict on the **wrong company**.
+- A row added while a run was busy waited up to 3 hours.
+- Rows that failed were not retried, although I had written that they were.
+- A claim only needed a valid signal id, so an invented fact with "S1" next to it was accepted.
+- A search that found nothing raised confidence.
+- I used a Postgres advisory lock. Neon's default connection goes through a pooler, where that lock is not reliable.
+
+## Evaluation
+
+`eval/companies.csv` has 12 companies with my label and reason, including one invented name that must come back unknown. The labels were fixed before the scored runs.
+
+| | Exact match | One level off | Miss | Claims with an untraceable number |
+|---|---|---|---|---|
+| v1: plain prompt, no quote check | TODO | TODO | TODO | TODO |
+| v2: quotes required and checked | TODO | TODO | TODO | TODO |
+
+What I learned from the misses: TODO. Twelve companies is a small set, so this shows direction, not accuracy.
+
+## Why these tools
+
+| Choice | Why | Cost of it |
 |---|---|---|
-| GET | `/` | Dashboard: prospects (best first), KPIs, signal health, recent runs |
-| GET | `/brief` | **Founder brief**: who to call, in what order, what to ask first, what changed, what needs a human. Printable |
-| GET | `/company/{domain}` | One company: verdict, evidence, every signal, history |
-| GET | `/api/companies`, `/api/companies/{domain}` | Same as JSON |
-| GET | `/api/runs`, `/api/runs/{id}` | Run history with per-signal pass/fail and LLM usage |
-| POST | `/api/run` | Start a run now (header `X-API-Key`) |
-| POST | `/api/hooks/sheet` | Called by the Sheet trigger, debounced to one run per 90 s |
-| GET | `/docs` | Interactive API docs |
+| Playwright | Many company sites are empty until JavaScript runs | Heavy, so it runs on GitHub, not the web host |
+| GitHub Actions as the runner | Free, enough memory, and gives the schedule | Takes a minute or two to start; cron can run late |
+| Neon Postgres | Free, no card, sleeps when idle | First query after a sleep is slower |
+| Groq, then Gemini, then a second Groq model | Free limits are per model, and Groq's allows roughly one verdict a minute | Two verdicts can come from different models, so the model is stored with each |
+| Service account for the Sheet | No login popup, and it only sees Sheets shared with it | The Sheet must be shared with its address |
+| Render | Free public URL from the same image | Sleeps after 15 minutes |
 
-## 6. GitHub workflows
+## What I would change next
 
-- **`ci.yml`** on every push and PR: `ruff` lint, `pytest` (30 tests with an in-memory Sheet, SQLite and a mock LLM),
-  `docker build`, and a check that the image starts.
-- **`pipeline.yml`** starts the pipeline with nobody clicking: every 3 hours (cron), on `repository_dispatch`
-  from the API or the Sheet trigger, or by hand.
-- **`eval.yml`** (manual) scores the agent on the labelled set below.
+1. Read the company's terms and privacy policy as a signal. That is where data rights are actually written.
+2. Score against real outcomes: which companies agreed to a call, and which signed.
+3. A queue with one job per company, so 1,000 companies run side by side.
+4. An always-on worker, so a new row takes seconds.
 
-## 7. Evaluation
+## Run it yourself
 
-`eval/companies.csv` holds 12 Indian companies I labelled **before** running the agent, with my reason
-for each label, plus one made-up company that must come back `unknown`.
+1. **Google:** create a project, enable the Sheets API, create a service account and a JSON key. Share a Sheet with the service account as Editor. Put `company` and `website` in row 1. The agent adds the rest.
+2. **GitHub secrets:** `DATABASE_URL`, `SHEET_ID`, `GOOGLE_SERVICE_ACCOUNT_JSON`, `GROQ_API_KEY`, `GEMINI_API_KEY`.
+3. **Render:** new Blueprint from this repo. Fill in the values it asks for. `GITHUB_DISPATCH_TOKEN` is a fine-grained token for this repo with Contents: read and write.
+4. **Instant trigger, optional:** paste `apps_script/Code.gs` into the Sheet's Apps Script, set `APP_URL` and `API_KEY` as script properties, run `installTrigger` once.
 
-| Prompt | Exact match | One level off | Miss |
-|---|---|---|---|
-| v1 (plain instructions) | _fill in_ | | |
-| v2 (analyst framing, mandatory citations and counter-evidence) | _fill in_ | | |
+Locally: `cp .env.example .env`, then `docker compose up --build`. Tests need no keys: `pip install -r requirements-dev.txt && pytest`.
 
-Full tables: `eval/results_v1.md`, `eval/results_v2.md`.
-What I learned from the misses: _fill in after the run_.
+| | |
+|---|---|
+| `GET /api/companies`, `/api/companies/{domain}` | Verdicts with evidence, refused claims and signals |
+| `GET /api/runs`, `/api/runs/{id}` | Run history |
+| `POST /api/submit` | Add a company. Public, limited per hour. |
+| `POST /api/run` | Start a run. Needs `X-API-Key`. |
+| `GET /brief` | Call list, ready to print |
 
-## 8. Why these tools
-
-| Choice | Why | What I gave up |
-|---|---|---|
-| Python + FastAPI | Best libraries for Sheets, Playwright and Postgres; FastAPI gives typed endpoints and `/docs` for free | — |
-| Playwright | Renders JavaScript sites; one browser per run, a fresh context per company | Heavier than HTTP, so it runs on Actions, not on the web server |
-| Neon Postgres | Real Postgres, free with no card, sleeps when idle; JSON columns keep raw signals | Cold start of a second or so |
-| Groq → Gemini | Both free; two providers means one rate limit never stops a run | Free-tier models change; model names are env vars |
-| GitHub Actions as the runner | Free, enough RAM for Chromium, gives the schedule and the CI | Cron can be a few minutes late (hence the instant trigger) |
-| Render free | Real public URL from the same Docker image | Sleeps after 15 min idle; the first request takes about a minute |
-| Service account for Sheets | Proper server-to-server auth, no OAuth popup, access limited to Sheets shared with it | Someone must share the Sheet with its email |
-| Code-side grounding rules | Confidence and citations can be tested, not just hoped for | Slightly conservative confidences |
-
-## 9. What I'd change next
-
-- A job queue (one message per company) instead of a batch, so 1,000 companies run in parallel workers.
-- Cache signals for 24 hours, and re-fetch only those that change often (careers, news).
-- A larger labelled set built with LH2's GTM team, scored per factor, to tune the rubric against real deal outcomes.
-- Contact discovery for the suggested role, and push strong fits straight into the CRM.
-- Paid hosting (Cloud Run) to remove the cold start.
-
----
-No keys or secrets are committed: everything is read from environment variables (`.env.example` lists them).
+No keys are in this repo. `.env.example` lists what is needed.

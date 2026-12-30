@@ -27,7 +27,6 @@ jobs:
           chmod 777 eval
           docker run --rm --shm-size=1g -v "$PWD/eval:/app/eval" \
             -e GROQ_API_KEY -e GEMINI_API_KEY -e GITHUB_TOKEN -e DATABASE_URL=sqlite:////tmp/eval.db \
-            -e MAX_COMPANIES_PER_RUN=20 \
             lh2-intel python -m eval.run_eval --prompt "${{ inputs.prompt }}"
       - uses: actions/upload-artifact@v4
         with:

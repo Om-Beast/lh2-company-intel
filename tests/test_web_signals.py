@@ -80,3 +80,24 @@ async def test_github_from_site_link_and_missing_link():
         none = await web.github(c, None)
     assert r.ok and r.data["total_stars"] == 15 and r.data["top_languages"] == ["Kotlin", "Go"]
     assert not none.ok
+
+
+async def test_news_needs_the_whole_name_not_one_common_word():
+    async with client() as c:
+        r = await web.news(c, "Khatabook Social")
+    assert not r.ok
+
+
+async def test_a_guessed_website_must_name_the_company():
+    def site(req):
+        if "duckduckgo" in str(req.url):
+            return httpx.Response(403)
+        if req.url.host == "acmehealth.com":
+            return httpx.Response(200, text="<title>This domain is for sale</title>")
+        if req.url.host == "acmehealth.in":
+            return httpx.Response(200, text="<title>Acme Health | Clinic software</title>")
+        raise httpx.ConnectError("no such host")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(site)) as c:
+        assert await web.resolve_website(c, "Acme Health Pvt Ltd") == "https://acmehealth.in"
+        assert await web.resolve_website(c, "Nobody Here") is None

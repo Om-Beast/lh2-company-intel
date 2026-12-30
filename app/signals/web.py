@@ -92,17 +92,32 @@ async def knowledge(client: httpx.AsyncClient, name: str, website: str | None) -
 
 
 async def resolve_website(client: httpx.AsyncClient, name: str) -> str | None:
-    """Used only when the Sheet row has no website: try DuckDuckGo's HTML results."""
+    """Only when the row has no website. Every candidate must name the company in its own title."""
+    words = [w for w in re.findall(r"[a-z0-9]+", name.lower()) if w not in {"pvt", "ltd", "private", "limited", "inc"}]
+    joined = "".join(words)
+    candidates: list[str] = []
     try:
         r = await client.get("https://html.duckduckgo.com/html/", params={"q": f"{name} official website"})
-        for href in re.findall(r'class="result__a" href="([^"]+)"', r.text)[:5]:
+        for href in re.findall(r'class="result__a" href="([^"]+)"', r.text)[:4]:
             if "uddg=" in href:
                 href = unquote(parse_qs(urlparse(href).query).get("uddg", [""])[0])
-            d = normalize_domain(href)
-            if d and not any(b in d for b in ("wikipedia", "linkedin", "crunchbase", "tracxn", "glassdoor", "ambitionbox")):
-                return normalize_url(d)
-    except Exception:  # noqa: BLE001
-        return None
+            if d := normalize_domain(href):
+                candidates.append(d)
+    except httpx.HTTPError:
+        pass
+    if joined:
+        candidates += [f"{joined}.{tld}" for tld in ("com", "in", "ai", "co", "io")]
+    for d in dict.fromkeys(candidates):
+        if any(b in d for b in ("tracxn", "glassdoor", "ambitionbox", "zaubacorp", "justdial")):
+            continue
+        try:
+            r = await client.get(f"https://{d}", timeout=8)
+        except httpx.HTTPError:
+            continue
+        title = re.search(r"<title[^>]*>(.*?)</title>", r.text[:200_000], re.S | re.I)
+        squashed = re.sub(r"[^a-z0-9]", "", (title.group(1) if title else "").lower())
+        if r.status_code < 400 and joined and joined in squashed:
+            return normalize_url(str(r.url))
     return None
 
 
@@ -123,7 +138,7 @@ async def news(client: httpx.AsyncClient, name: str) -> SignalResult:
     items = []
     for it in root.iter("item"):
         title = it.findtext("title") or ""
-        if not (_tokens(name) & _tokens(title)):
+        if not _tokens(name) or not _tokens(name) <= _tokens(title):
             continue
         pub = it.findtext("pubDate")
         try:

@@ -9,14 +9,20 @@ from __future__ import annotations
 
 import asyncio
 import hmac
-from datetime import UTC, datetime, timedelta
+import logging
+import time
 
 import httpx
 from fastapi import BackgroundTasks, FastAPI, Header, HTTPException
 from fastapi.responses import HTMLResponse
+from pydantic import BaseModel, Field
 
 from app import db, ui
 from app.config import settings
+from app.sheets import open_sheet
+from app.util import normalize_domain
+
+log = logging.getLogger("api")
 
 app = FastAPI(title="LH2 company-intelligence agent", version="1.0")
 
@@ -31,7 +37,7 @@ def _check_key(key: str | None) -> None:
 @app.get("/health")
 def health() -> dict:
     with db.connect() as conn:
-        conn.execute(db.text("SELECT 1"))
+        conn.execute(db.select(1))
     return {"ok": True, "db": db.get_engine().dialect.name}
 
 
@@ -93,23 +99,82 @@ async def api_run_now(background: BackgroundTasks, x_api_key: str | None = Heade
 
 @app.post("/api/hooks/sheet", status_code=202)
 async def sheet_hook(background: BackgroundTasks, x_api_key: str | None = Header(default=None)) -> dict:
-    """Called by the Apps Script trigger when someone edits the Sheet. Debounced to 1 run / 90 s."""
+    """Called by the Apps Script trigger when someone edits the Sheet. Never debounced: GitHub keeps one run
+    going and one waiting, so extra calls collapse by themselves and no edit is lost."""
     _check_key(x_api_key)
-    last = db.last_run_started_at()
-    if last is not None:
-        if last.tzinfo is None:
-            last = last.replace(tzinfo=UTC)
-        if datetime.now(UTC) - last < timedelta(seconds=90):
-            return {"accepted": False, "reason": "a run started less than 90 s ago; it will pick this row up"}
     return await _trigger("sheet_edit", background)
 
 
-# ---------- dashboard ----------
+# ---------- try it: anyone can add a company from the live page ----------
+
+
+class Submission(BaseModel):
+    company: str = Field(min_length=2, max_length=80)
+    website: str = Field(default="", max_length=200)
+
+
+@app.post("/api/submit", status_code=202)
+async def submit(body: Submission, background: BackgroundTasks) -> dict:
+    """Public, so it is limited: it can only add one row to the Sheet, N times an hour in total."""
+    company, website = " ".join(body.company.split()), body.website.strip()
+    if len(company) < 2 or not any(ch.isalnum() for ch in company):
+        raise HTTPException(422, "Enter a company name.")
+    if website and not normalize_domain(website):
+        raise HTTPException(422, "That website does not look right. Leave it empty and the agent will look for it.")
+    if known := db.find_judged(company, normalize_domain(website)):
+        return {"key": known}  # already answered: show it instead of adding a second row
+    recent = db.submissions_since(time.time() - 3600)
+    for r in recent:
+        if r["company"].lower() == company.lower() and r["at"] > time.time() - 600:
+            return {"row_id": r["row_id"], "repeat": True}
+    if len(recent) >= settings.submits_per_hour:
+        raise HTTPException(429, "The free LLM quota is shared, so this page takes a limited number per hour. Try later, or add a row to the Sheet.")
+    try:
+        row_id = await asyncio.to_thread(lambda: open_sheet().append(company, website))
+    except Exception as e:
+        log.exception("could not write to the sheet")
+        raise HTTPException(503, "Could not reach the Google Sheet. Please try again in a minute.") from e
+    db.add_submission(row_id, company)
+    db.emit(None, row_id, company, "queued")
+    try:
+        await _trigger("live_page", background)
+    except (HTTPException, httpx.HTTPError):  # the row is safe in the Sheet; the scheduled run will take it
+        log.exception("dispatch failed")
+        db.emit(None, row_id, company, "queued", "waiting for the next scheduled run")
+    return {"row_id": row_id}
+
+
+@app.get("/api/track/{row_id}")
+def api_track(row_id: str) -> dict:
+    ev = db.row_events(row_id)
+    if not ev:
+        raise HTTPException(404, "unknown row")
+    last = max((x["run_id"] or 0 for x in ev), default=0)  # a retry starts its steps again
+    ev = [x for x in ev if x["stage"] == "queued" or x["run_id"] == last]
+    return {"events": [{k: x[k] for k in ("stage", "ok", "detail")} for x in ev], "key": db.key_for_row(row_id)}
+
+
+@app.get("/api/live")
+def api_live() -> dict:
+    runs = db.list_runs(1)
+    return {"running": bool(runs and runs[0]["status"] == "running"),
+            "events": [{k: x[k] for k in ("company", "stage", "ok", "detail")} for x in db.recent_events()]}
+
+
+# ---------- pages ----------
 
 
 @app.get("/", response_class=HTMLResponse)
-def dashboard_page() -> str:
-    return ui.dashboard(db.latest_verdicts(), db.list_runs(8), db.signal_health())
+def home() -> str:
+    return ui.dashboard(db.latest_verdicts(), db.list_runs(6))
+
+
+@app.get("/track/{row_id}", response_class=HTMLResponse)
+def track_page(row_id: str) -> str:
+    ev = db.row_events(row_id)
+    if not ev:
+        raise HTTPException(404, "unknown row")
+    return ui.track(row_id, ev[0]["company"])
 
 
 @app.get("/company/{key}", response_class=HTMLResponse)
@@ -122,4 +187,4 @@ def company_page(key: str) -> str:
 
 @app.get("/brief", response_class=HTMLResponse)
 def brief_page() -> str:
-    return ui.brief(db.latest_verdicts(), db.list_runs(8), db.signal_health())
+    return ui.brief(db.latest_verdicts())
