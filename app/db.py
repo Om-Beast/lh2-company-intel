@@ -237,7 +237,8 @@ def latest_verdicts() -> list[dict]:
         )
         q = (
             select(companies, verdicts.c.fit, verdicts.c.confidence, verdicts.c.summary, verdicts.c.created_at.label("judged_at"),
-                   verdicts.c.data_assets, verdicts.c.follow_up_question, verdicts.c.contact_role, verdicts.c.run_id)
+                   verdicts.c.data_assets, verdicts.c.follow_up_question, verdicts.c.contact_role, verdicts.c.run_id,
+                   verdicts.c.scores, verdicts.c.changes)
             .join(sub, sub.c.company_id == companies.c.id)
             .join(verdicts, verdicts.c.id == sub.c.vid)
             .order_by(verdicts.c.confidence.desc())
@@ -296,3 +297,21 @@ def run_detail(run_id: int) -> dict | None:
 def last_run_started_at() -> datetime | None:
     with connect() as conn:
         return conn.execute(select(func.max(runs.c.started_at))).scalar()
+
+
+def signal_health(limit_runs: int = 20) -> dict[str, dict[str, int]]:
+    """Per source: how many of the recent signals succeeded."""
+    with connect() as conn:
+        recent = select(runs.c.id).order_by(runs.c.id.desc()).limit(limit_runs).subquery()
+        q = (
+            select(signals.c.source, signals.c.ok, func.count().label("n"))
+            .where(signals.c.run_id.in_(select(recent.c.id)))
+            .group_by(signals.c.source, signals.c.ok)
+        )
+        out: dict[str, dict[str, int]] = {}
+        for r in conn.execute(q).mappings():
+            d = out.setdefault(r["source"], {"ok": 0, "total": 0})
+            d["total"] += r["n"]
+            if r["ok"]:
+                d["ok"] += r["n"]
+        return out
