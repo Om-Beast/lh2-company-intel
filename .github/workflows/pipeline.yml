@@ -1,0 +1,37 @@
+# Starts the pipeline on its own: on a schedule, when the API asks (repository_dispatch),
+# or by hand. Runs inside the same Docker image that serves the API.
+name: Pipeline
+
+on:
+  schedule:
+    - cron: "17 */3 * * *"   # every 3 hours, at an off-peak minute
+  repository_dispatch:
+    types: [run-pipeline]     # sent by POST /api/run and the Sheet trigger
+  workflow_dispatch:
+
+concurrency:
+  group: pipeline
+  cancel-in-progress: false   # a new run waits; it never interrupts one mid-way
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build image
+        run: docker build -t lh2-intel .
+      - name: Run pipeline
+        env:
+          TRIGGER: ${{ github.event.client_payload.trigger || (github.event_name == 'schedule' && 'schedule') || 'manual' }}
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          SHEET_ID: ${{ secrets.SHEET_ID }}
+          GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          docker run --rm --shm-size=1g \
+            -e DATABASE_URL -e SHEET_ID -e GOOGLE_SERVICE_ACCOUNT_JSON \
+            -e GROQ_API_KEY -e GEMINI_API_KEY -e GITHUB_TOKEN \
+            lh2-intel python -m app.pipeline --trigger "$TRIGGER"

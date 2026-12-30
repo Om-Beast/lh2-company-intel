@@ -1,0 +1,26 @@
+# Local run with a real Postgres:  docker compose up --build
+# then:  docker compose run --rm pipeline
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: intel
+    ports: ["5432:5432"]
+
+  api:
+    build: .
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql://postgres:postgres@db:5432/intel
+    ports: ["8000:8000"]
+    depends_on: [db]
+
+  pipeline:
+    build: .
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql://postgres:postgres@db:5432/intel
+    command: python -m app.pipeline --trigger manual
+    depends_on: [db]
+    profiles: ["run"]

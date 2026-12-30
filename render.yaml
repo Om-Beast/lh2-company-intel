@@ -1,0 +1,23 @@
+# Render blueprint: New + → Blueprint → pick this repo. Secrets are entered in the Render dashboard.
+services:
+  - type: web
+    name: lh2-company-intel
+    runtime: docker
+    plan: free
+    region: singapore
+    healthCheckPath: /health
+    envVars:
+      - key: DATABASE_URL
+        sync: false
+      - key: API_KEY
+        generateValue: true
+      - key: GITHUB_REPO
+        value: Om-Beast/lh2-company-intel
+      - key: GITHUB_DISPATCH_TOKEN
+        sync: false
+      - key: SHEET_ID
+        sync: false
+      - key: GOOGLE_SERVICE_ACCOUNT_JSON
+        sync: false
+      - key: USE_BROWSER
+        value: "0"

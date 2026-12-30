@@ -1,0 +1,10 @@
+.env
+*.db
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+.venv/
+# never commit Google service-account keys
+*service-account*.json
+*-key.json
+credentials*.json

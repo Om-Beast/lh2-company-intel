@@ -1,0 +1,37 @@
+# Scores the agent on the hand-labelled set in eval/companies.csv. Run by hand from the Actions tab.
+# Uses a throwaway SQLite DB, so it never touches the production database or the Sheet.
+name: Eval
+
+on:
+  workflow_dispatch:
+    inputs:
+      prompt:
+        description: "Prompt version"
+        default: "v2"
+        type: choice
+        options: [v1, v2]
+
+jobs:
+  eval:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t lh2-intel .
+      - name: Run eval
+        env:
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          chmod 777 eval
+          docker run --rm --shm-size=1g -v "$PWD/eval:/app/eval" \
+            -e GROQ_API_KEY -e GEMINI_API_KEY -e GITHUB_TOKEN -e DATABASE_URL=sqlite:////tmp/eval.db \
+            -e MAX_COMPANIES_PER_RUN=20 \
+            lh2-intel python -m eval.run_eval --prompt "${{ inputs.prompt }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: eval-${{ inputs.prompt }}
+          path: eval/results_*.md
+      - name: Show results in the run summary
+        run: cat eval/results_*.md >> "$GITHUB_STEP_SUMMARY"
