@@ -14,8 +14,8 @@ jobs:
         ports: ["5432:5432"]
         options: --health-cmd "pg_isready -U postgres" --health-interval 3s --health-timeout 3s --health-retries 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with: { python-version: "3.12", cache: pip, cache-dependency-path: "requirements*.txt" }
       - run: pip install -r requirements-dev.txt
       - run: ruff check .
@@ -30,7 +30,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions: { contents: read, packages: write }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - run: docker build -t lh2-intel .
       - name: The image starts, and its browser opens a page that needs JavaScript
         run: |
@@ -49,4 +49,6 @@ jobs:
         run: |
           IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}:main"
           echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          docker tag lh2-intel "$IMAGE" && docker push "$IMAGE"
+          docker tag lh2-intel "$IMAGE"
+          for try in 1 2 3; do docker push -q "$IMAGE" && exit 0; sleep 10; done   # the registry refuses a push now and then
+          exit 1
