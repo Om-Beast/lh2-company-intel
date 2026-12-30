@@ -88,3 +88,26 @@ async def test_following_a_duplicate_row_ends_instead_of_spinning(live):
     rid = c.post("/api/submit", json={"company": "Acme India", "website": "acme.com"}).json()["row_id"]
     await run_pipeline("live_page", sheet=live, collect=collect)
     assert c.get(f"/api/track/{rid}").json()["events"][-1]["stage"] == "duplicate"
+
+
+def test_quote_is_shown_where_it_stands_in_the_page():
+    from app.ui import in_context
+    text = "Welcome. " * 30 + "We run 28 pathology labs of our own <in Pune>. " + "Thanks. " * 30
+    out = in_context(text, "28 pathology labs")
+    assert "<mark>28 pathology labs</mark>" in out and "&lt;in Pune&gt;" in out and out.startswith("…") and out.endswith("…")
+    fields = "title: Acme\ntext_excerpt: We run 28 labs\nmentions_ai: False"
+    assert in_context(fields, "run 28 labs") == "We <mark>run 28 labs</mark>"  # no field names or neighbours leak in
+
+
+async def test_a_claim_cannot_close_the_script_tag(monkeypatch):
+    from app import ui
+    c = {"name": "</script><b>", "evidence": [{"claim": "</script>x", "quote": "q", "signal": "S1"}] * 2}
+    monkeypatch.setattr(ui, "ranked", lambda comps: [])
+    assert "</script>" in ui.xray_data([c])[0]["name"]
+    monkeypatch.undo()
+    full = {"key": "k", "website": None, "fit": "weak", "confidence": 0.1, "summary": "", "follow_up_question": "", "data_type": "none", **c}
+    assert ui.dashboard([full], []).count("</script>") == 1
+
+
+def test_fonts_are_served():
+    assert c.get("/static/inter.woff2").status_code == 200

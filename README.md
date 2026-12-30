@@ -68,9 +68,9 @@ The LLM has to attach an exact quote to every claim. Then plain code, not anothe
 2. Is the quote really in the stored text?
 3. Is every number in the claim in that text?
 
-A claim that fails is refused, saved with the reason, and shown blacked out on the company page. If many fail, confidence drops. If no supporting claim survives, the verdict becomes unknown.
+A claim that fails is refused, saved with the reason, and shown covered up on the company page. If many fail, confidence drops. If no supporting claim survives, the verdict becomes unknown.
 
-Confidence also has a ceiling based on how many signals found something: 2 signals 0.50, 3 signals 0.65, 4 signals 0.80. A search that worked but found nothing does not count. The page always shows what the model said, what the ceiling was, and why.
+Confidence also has a ceiling based on how many signals found something: 2 signals 0.50, 3 signals 0.65, 4 signals 0.80. A search that worked but found nothing does not count. The company page always shows what the model said, what the ceiling was, and why. It also shows each quote highlighted where it stands in the saved text.
 
 **What this does not catch:** a real quote with a wrong conclusion drawn from it. That is why the quote is shown next to the claim, so a person can disagree.
 
@@ -87,7 +87,7 @@ Website text is treated as data. If a page contains text aimed at AI tools, the 
 | Someone sorts, edits or deletes rows mid-run | Results are matched by row id at the moment of writing. An edited row is judged again. |
 | The same company twice | Matched by domain and marked `duplicate of row N`. |
 
-Each of these has a test. There are 70, and CI runs them on SQLite and on real Postgres.
+Each of these has a test. There are 73, and CI runs them on SQLite and on real Postgres.
 
 ### What broke in my first version
 

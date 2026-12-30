@@ -11,10 +11,12 @@ import asyncio
 import hmac
 import logging
 import time
+from pathlib import Path
 
 import httpx
 from fastapi import BackgroundTasks, FastAPI, Header, HTTPException
 from fastapi.responses import HTMLResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from app import db, ui
@@ -24,7 +26,8 @@ from app.util import normalize_domain
 
 log = logging.getLogger("api")
 
-app = FastAPI(title="LH2 company-intelligence agent", version="1.0")
+app = FastAPI(title="Data-partner agent", version="1.0")
+app.mount("/static", StaticFiles(directory=Path(__file__).parent / "static"), name="static")
 
 
 def _check_key(key: str | None) -> None:
