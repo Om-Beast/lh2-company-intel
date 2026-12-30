@@ -19,10 +19,8 @@ def detect_changes(prev: dict[str, dict], now: dict[str, dict], prev_fit: str | 
     if a is not None and b is not None and a != b:
         out.append(f"open roles {a} → {b}")
 
-    old_news = {h["title"] for h in ((prev.get("news") or {}).get("data") or {}).get("headlines", [])}
-    new_news = [h["title"] for h in ((now.get("news") or {}).get("data") or {}).get("headlines", []) if h["title"] not in old_news]
-    if new_news and (prev.get("news") or {}).get("ok"):
-        out.append(f"{len(new_news)} new headline(s): {new_news[0][:80]}")
+    if (prev.get("policy") or {}).get("ok") and (now.get("policy") or {}).get("ok") and prev["policy"]["data"] != now["policy"]["data"]:
+        out.append("terms or privacy policy changed")
 
     pd, nd = (prev.get("homepage") or {}).get("data") or {}, (now.get("homepage") or {}).get("data") or {}
     if pd.get("title") and nd.get("title") and pd["title"] != nd["title"]:
@@ -30,7 +28,7 @@ def detect_changes(prev: dict[str, dict], now: dict[str, dict], prev_fit: str | 
     if pd.get("description") and nd.get("description") and pd["description"] != nd["description"]:
         out.append("homepage positioning changed")
 
-    for src in ("homepage", "careers", "knowledge", "news", "hn", "github"):
+    for src in ("homepage", "careers", "knowledge", "policy", "hn", "github"):
         was, is_ = (prev.get(src) or {}).get("ok"), (now.get(src) or {}).get("ok")
         if was and is_ is False:
             out.append(f"{src} signal now failing")

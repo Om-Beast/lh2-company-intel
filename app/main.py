@@ -39,6 +39,12 @@ def _check_key(key: str | None) -> None:
 
 @app.get("/health")
 def health() -> dict:
+    """Render calls this all the time, so it leaves the database alone and lets it sleep."""
+    return {"ok": True}
+
+
+@app.get("/health/db")
+def health_db() -> dict:
     with db.connect() as conn:
         conn.execute(db.select(1))
     return {"ok": True, "db": db.get_engine().dialect.name}

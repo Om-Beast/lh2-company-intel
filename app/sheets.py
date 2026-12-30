@@ -150,7 +150,8 @@ class GoogleSheet:
             self._read()
         rid = new_row_id()
         cells = {"company": company, "website": website, "status": "queued", "row_id": rid}
-        _retry(self.ws.append_row)([cells.get(h, "") for h in self._headers], value_input_option="RAW", table_range="A1")
+        _retry(self.ws.append_row)([cells.get(h, "") for h in self._headers], value_input_option="RAW", insert_data_option="INSERT_ROWS",
+                                   table_range="A1")  # INSERT_ROWS: never write over rows below a blank line
         return rid
 
     def _style(self, headers: list[str]) -> None:

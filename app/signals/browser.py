@@ -12,10 +12,11 @@ from __future__ import annotations
 import re
 from typing import Any
 from urllib.parse import urljoin, urlparse
+from urllib.robotparser import RobotFileParser
 
 import httpx
 
-from app.config import settings
+from app.config import BOT_NAME, settings
 from app.signals.base import SignalResult, get_json
 from app.util import clip
 
@@ -27,6 +28,7 @@ VERTICAL_KEYWORDS: dict[str, list[str]] = {
     "company_ops": ["workflow", "automation", "crm", "erp", "dashboard", "saas", "operations", "back office"],
 }
 
+ROBOTS_SAYS_NO = "robots.txt asks bots not to read this page"
 BOT_WALL = re.compile(r"(verify you are human|are you a robot|captcha|access denied|attention required)", re.I)
 CAREERS_LINK = re.compile(r"(career|jobs|join[-\s]?us|work[-\s]?with[-\s]?us|hiring|openings|vacanc)", re.I)
 ROLE_WORDS = re.compile(
@@ -43,7 +45,7 @@ TEAM_BUCKETS = {
 }
 
 EXTRACT_JS = """
-() => {
+(limit) => {
   const q = (s) => Array.from(document.querySelectorAll(s));
   const meta = (n) => (document.querySelector(`meta[name="${n}"]`) || document.querySelector(`meta[property="${n}"]`) || {}).content || "";
   return {
@@ -52,7 +54,7 @@ EXTRACT_JS = """
     site_name: meta("og:site_name"),
     h1: q("h1").map(e => e.innerText.trim()).filter(Boolean).slice(0, 4),
     h2: q("h2").map(e => e.innerText.trim()).filter(Boolean).slice(0, 10),
-    text: (document.body ? document.body.innerText : "").slice(0, 6000),
+    text: (document.body ? document.body.innerText : "").slice(0, limit),
     links: q("a[href]").map(a => ({href: a.href, text: (a.innerText || "").trim().slice(0, 80)})).slice(0, 400),
     frames: q("iframe[src]").map(f => f.src).slice(0, 20),
   };
@@ -66,6 +68,24 @@ class Browser:
     def __init__(self) -> None:
         self._pw = None
         self._browser = None
+        self._robots: dict[str, RobotFileParser | None] = {}
+
+    async def allowed(self, client: httpx.AsyncClient, url: str) -> bool:
+        """Follow robots.txt. No file, or one we cannot read, means no restriction (the standard's own rule)."""
+        u = urlparse(url)
+        root = f"{u.scheme}://{u.netloc}"
+        if root not in self._robots:
+            rp = None
+            try:
+                r = await client.get(f"{root}/robots.txt", timeout=8)
+                if r.status_code == 200 and "<html" not in r.text[:500].lower():
+                    rp = RobotFileParser()
+                    rp.parse(r.text.splitlines())
+            except httpx.HTTPError:
+                pass
+            self._robots[root] = rp
+        rp = self._robots[root]
+        return rp is None or rp.can_fetch(BOT_NAME, url)
 
     async def __aenter__(self) -> Browser:
         from playwright.async_api import async_playwright
@@ -97,13 +117,13 @@ class Browser:
         return ctx, page
 
 
-async def _open(page, url: str) -> dict:
+async def _open(page, url: str, limit: int = 6000) -> dict:
     resp = await page.goto(url, wait_until="domcontentloaded")
     try:
         await page.wait_for_load_state("networkidle", timeout=6000)
     except Exception:  # noqa: BLE001 - some sites never go idle; what we have is enough
         pass
-    info = await page.evaluate(EXTRACT_JS)
+    info = await page.evaluate(EXTRACT_JS, limit)
     info["status"] = resp.status if resp else None
     info["final_url"] = page.url
     return info
@@ -120,7 +140,9 @@ def _same_site(href: str, base: str) -> bool:
     return a.endswith(b.removeprefix("www.")) or b.endswith(a.removeprefix("www."))
 
 
-async def homepage(browser: Browser, url: str) -> SignalResult:
+async def homepage(browser: Browser, client: httpx.AsyncClient, url: str) -> SignalResult:
+    if not await browser.allowed(client, url):
+        return SignalResult("homepage", "browser", False, url, error=ROBOTS_SAYS_NO)
     ctx, page = await browser.new_page()
     try:
         info = await _open(page, url)
@@ -140,7 +162,8 @@ async def homepage(browser: Browser, url: str) -> SignalResult:
         "github": next((x["href"] for x in links if "github.com/" in x["href"]), None),
         "docs_or_api": next((x["href"] for x in links if re.search(r"\b(docs|developer|api)\b", x["href"] + " " + x["text"], re.I)), None),
         "blog": next((x["href"] for x in links if re.search(r"/blog|engineering", x["href"], re.I)), None),
-        "privacy": next((x["href"] for x in links if "privacy" in x["href"].lower()), None),
+        "privacy": next((x["href"] for x in links if re.search(r"privacy", x["href"] + " " + x["text"], re.I)), None),
+        "terms": next((x["href"] for x in links if re.search(r"terms|tos\b|conditions", x["href"] + " " + x["text"], re.I)), None),
     }
     data = {
         "title": clip(info.get("title"), 160),
@@ -190,6 +213,8 @@ async def _ats_jobs(client: httpx.AsyncClient, kind: str, board: str) -> list[st
 
 async def careers(browser: Browser, client: httpx.AsyncClient, site_url: str, careers_url: str | None) -> SignalResult:
     target = careers_url or urljoin(site_url + "/", "careers")
+    if not await browser.allowed(client, target):
+        return SignalResult("careers", "browser", False, target, error=ROBOTS_SAYS_NO)
     ctx, page = await browser.new_page()
     try:
         info = await _open(page, target)
@@ -222,3 +247,57 @@ async def careers(browser: Browser, client: httpx.AsyncClient, site_url: str, ca
               "titles": titles[:20], "teams": bucket_titles(titles), "says_no_openings": no_openings,
               "note": "count is approximate: read from page links" if titles else "no job titles found on page"},
     )
+
+
+# ---------- terms and privacy policy ----------
+
+# Sentences that say who owns the data and what the company may do with it. Higher weight = read first.
+CLAUSES = [
+    (5, r"\b(you|users?|customers?|clients?|patients?|merchants?) (retain|own|keep|hold)s?\b|\bownership of\b|\b(remains?|is) the property of\b|\bowns? (all|any|the|your|their|its|such)\b|\bbelongs? to\b"),
+    (5, r"\b(anonymi[sz]ed|aggregated?|de-?identified|pseudonymi[sz]ed)\b"),
+    (4, r"\b(grant|licen[cs]e)s?\b.{0,60}\b(us|we|data|content|information)\b"),
+    (4, r"\b(not|never) (sell|rent|share|disclose|license)\b|\b(sell|rent|monetise|monetize)s? .{0,40}\b(data|information)\b"),
+    (3, r"\b(machine learning|train(ing)? .{0,20}models?|artificial intelligence|research purposes)\b"),
+    (2, r"\b(share|disclose|transfer).{0,60}\b(third part(y|ies)|partners|affiliates)\b"),
+    (2, r"\bdata (processor|controller|fiduciary)\b|\bon behalf of (our|the) (customers?|clients?)\b"),
+]
+
+
+def data_clauses(text: str, limit: int = 5) -> list[str]:
+    scored = []
+    for i, raw in enumerate(re.split(r"(?<=[.;])\s+|\n+", text)):
+        line = clip(raw, 300)
+        if 40 <= len(line) and (w := sum(w for w, rx in CLAUSES if re.search(rx, line, re.I))):
+            scored.append((-w, i, line))
+    best = sorted(scored)[:limit]
+    return list(dict.fromkeys(line for _, _, line in sorted(best, key=lambda x: x[1])))
+
+
+async def policy(browser: Browser, client: httpx.AsyncClient, site_url: str, links: dict[str, str]) -> SignalResult:
+    """What the company's own terms and privacy policy say about owning, sharing and licensing data."""
+    data: dict[str, Any] = {}
+    first_url, problems = None, []
+    guesses = {"privacy": "privacy-policy", "terms": "terms"}
+    for kind in ("terms", "privacy"):
+        url = links.get(kind) or urljoin(site_url + "/", guesses[kind])
+        if not await browser.allowed(client, url):
+            problems.append(f"{kind}: {ROBOTS_SAYS_NO}")
+            continue
+        ctx, page = await browser.new_page()
+        try:
+            info = await _open(page, url, limit=150_000)
+        except Exception as e:  # noqa: BLE001 - one missing page should not lose the other
+            problems.append(f"{kind}: {type(e).__name__}")
+            continue
+        finally:
+            await ctx.close()
+        if info.get("status") and info["status"] >= 400:
+            problems.append(f"{kind}: HTTP {info['status']}")
+        elif clauses := data_clauses(info.get("text", "")):
+            data[f"{kind}_says"] = clauses
+            first_url = first_url or info.get("final_url")
+        else:
+            problems.append(f"{kind}: no sentence about data rights")
+    if not data:
+        return SignalResult("policy", "browser", False, None, error="; ".join(problems))
+    return SignalResult("policy", "browser", True, first_url, data=data)

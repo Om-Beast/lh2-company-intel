@@ -22,7 +22,7 @@ from pydantic import BaseModel, Field, ValidationError, field_validator
 
 from app.config import settings
 from app.signals import SIGNAL_IDS
-from app.signals.base import is_informative
+from app.signals.base import is_informative, scrub
 from app.util import clip
 
 Fit = Literal["strong", "moderate", "weak", "unknown"]
@@ -30,10 +30,19 @@ FACTORS = ("vertical", "depth", "scarcity", "rights", "reach")
 DATA_TYPES = ("enterprise code", "clinical archive", "operational records", "recorded audio", "finance and legal documents", "none")
 
 
+def _text(v: Any) -> str:
+    return "" if v is None else scrub(v if isinstance(v, str) else flatten(v)).strip()
+
+
 class Claim(BaseModel):
     claim: str
     signal: str
     quote: str = ""
+
+    @field_validator("claim", "quote", mode="before")
+    @classmethod
+    def _str(cls, v: Any) -> str:
+        return _text(v)
 
     @field_validator("signal", mode="before")
     @classmethod
@@ -56,10 +65,37 @@ class Verdict(BaseModel):
     follow_up_question: str
     contact_role: str = ""
 
+    # Models return null, a bare string or "80%" now and then. Repair what has one clear meaning;
+    # anything else still fails and the model is asked again.
     @field_validator("fit", mode="before")
     @classmethod
     def _fit(cls, v: Any) -> str:
-        return str(v).strip().lower()
+        m = re.search(r"strong|moderate|weak|unknown", str(v).lower())
+        return m.group(0) if m else str(v)
+
+    @field_validator("confidence", mode="before")
+    @classmethod
+    def _conf(cls, v: Any) -> float:
+        words = {"high": 0.8, "medium": 0.5, "low": 0.25}
+        if isinstance(v, str):
+            v = words.get(v.strip().lower()) or float(v.strip().rstrip("%"))
+        return v / 100 if v > 1 else v
+
+    @field_validator("summary", "follow_up_question", "contact_role", mode="before")
+    @classmethod
+    def _strs(cls, v: Any) -> str:
+        return _text(v)
+
+    @field_validator("likely_data_assets", "gaps", "risks", mode="before")
+    @classmethod
+    def _lists(cls, v: Any) -> list[str]:
+        items = v if isinstance(v, list) else [v]
+        return [t for t in map(_text, items) if t]
+
+    @field_validator("evidence", "counter_evidence", mode="before")
+    @classmethod
+    def _claims(cls, v: Any) -> list[dict]:
+        return [c for c in v if isinstance(c, dict) and c.get("claim")] if isinstance(v, list) else []
 
     @field_validator("data_type", mode="before")
     @classmethod
@@ -93,7 +129,8 @@ Score five factors from 1 (bad) to 5 (great), using only the signals:
 - depth: years operating, scale, number of users, size of team. More history means a deeper archive.
 - scarcity: is the data private? Published articles, public repos and listings score 1.
 - rights: could this company itself sign a licence? High if it runs its own operation. Low if it only
-  processes records that belong to its clients or users.
+  processes records that belong to its clients or users. S4 quotes its own terms and privacy policy:
+  when present, it outranks marketing copy.
 - reach: can a founder's office get to a decision maker? A startup or mid-size firm beats a giant.
 
 Fit levels:
@@ -159,6 +196,8 @@ def _squash(text: str) -> str:
     return " " + re.sub(r"[^\w]+", " ", text.lower()).strip() + " "
 
 
+# Characters per signal. Groq's free tier allows 8,000 tokens a minute, prompt and reply together.
+BUDGET = {"homepage": 2600, "policy": 2400, "careers": 1100, "knowledge": 1200}
 HIDE = {"links", "frames", "vertical_hints", "final_url", "link", "note"}  # plumbing, not evidence
 
 
@@ -180,7 +219,7 @@ def build_evidence(name: str, website: str | None, results: list[dict]) -> Evide
     for r in sorted(results, key=lambda r: SIGNAL_IDS.get(r["source"], "S9")):
         sid = SIGNAL_IDS.get(r["source"], "S9")
         if is_informative(r):
-            text = flatten(_visible(r["data"]))[:2400].replace("</signal", "")
+            text = flatten(_visible(r["data"]))[:BUDGET.get(r["source"], 1000)].replace("</signal", "")
             texts[sid] = text
             if INJECTION.search(text):
                 injected.append(sid)
@@ -256,6 +295,8 @@ def ground(v: Verdict, texts: dict[str, str], need_quote: bool = True) -> Ground
         v.fit = "unknown"
     if v.fit != "unknown" and not v.evidence:
         v.fit = "unknown"
+    if not v.follow_up_question:
+        v.follow_up_question = "Which records do you create yourselves, and who owns them under your contracts?"
     cap, reason = min(caps)
     v.confidence = round(min(llm_conf, cap), 2)
     return Grounded(v, llm_conf, cap, reason, rejected)
@@ -299,7 +340,7 @@ async def _groq(client: httpx.AsyncClient, model: str, system: str, user: str) -
     if not settings.groq_api_key:
         raise LLMError("GROQ_API_KEY not set")
     url, headers = "https://api.groq.com/openai/v1/chat/completions", {"Authorization": f"Bearer {settings.groq_api_key}"}
-    body: dict[str, Any] = {"model": model, "temperature": 0.1, "max_completion_tokens": 2600,
+    body: dict[str, Any] = {"model": model, "temperature": 0.1, "max_completion_tokens": 2400,
                             "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]}
     extras = {"response_format": {"type": "json_object"}, **({"reasoning_effort": "low"} if "gpt-oss" in model else {})}
     r = await client.post(url, headers=headers, json={**body, **extras}, timeout=60)

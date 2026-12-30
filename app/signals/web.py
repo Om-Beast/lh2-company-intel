@@ -2,11 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 import time
-import xml.etree.ElementTree as ET
-from email.utils import parsedate_to_datetime
-from urllib.parse import parse_qs, quote, unquote, urlparse
+from urllib.parse import quote, urlparse
 
 import httpx
 
@@ -26,9 +25,8 @@ def _relevant(name: str, title: str, extract: str) -> bool:
     nt = _tokens(name)
     if not nt:
         return False
-    hay = _tokens(title) | _tokens(extract[:400])
     company_words = re.search(r"\b(company|startup|platform|founded|headquartered|firm|app|service)\b", extract, re.I)
-    return nt <= hay and bool(company_words)
+    return nt <= _tokens(title) and bool(company_words)  # a rival's article may mention this company, so the title decides
 
 
 def _claim_values(entity: dict, prop: str) -> list:
@@ -92,67 +90,25 @@ async def knowledge(client: httpx.AsyncClient, name: str, website: str | None) -
 
 
 async def resolve_website(client: httpx.AsyncClient, name: str) -> str | None:
-    """Only when the row has no website. Every candidate must name the company in its own title."""
+    """Only when the row has no website and Wikidata has none. Search engines block bots or forbid this use,
+    so try the likely domains instead, and accept one only if its title names the company."""
     words = [w for w in re.findall(r"[a-z0-9]+", name.lower()) if w not in {"pvt", "ltd", "private", "limited", "inc"}]
     joined = "".join(words)
-    candidates: list[str] = []
-    try:
-        r = await client.get("https://html.duckduckgo.com/html/", params={"q": f"{name} official website"})
-        for href in re.findall(r'class="result__a" href="([^"]+)"', r.text)[:4]:
-            if "uddg=" in href:
-                href = unquote(parse_qs(urlparse(href).query).get("uddg", [""])[0])
-            if d := normalize_domain(href):
-                candidates.append(d)
-    except httpx.HTTPError:
-        pass
-    if joined:
-        candidates += [f"{joined}.{tld}" for tld in ("com", "in", "ai", "co", "io")]
-    for d in dict.fromkeys(candidates):
-        if any(b in d for b in ("tracxn", "glassdoor", "ambitionbox", "zaubacorp", "justdial")):
-            continue
+    if not joined:
+        return None
+
+    async def try_one(domain: str) -> str | None:
         try:
-            r = await client.get(f"https://{d}", timeout=8)
-        except httpx.HTTPError:
-            continue
+            r = await client.get(f"https://{domain}", timeout=8)
+        except (httpx.HTTPError, httpx.InvalidURL):
+            return None
         title = re.search(r"<title[^>]*>(.*?)</title>", r.text[:200_000], re.S | re.I)
         squashed = re.sub(r"[^a-z0-9]", "", (title.group(1) if title else "").lower())
-        if r.status_code < 400 and joined and joined in squashed:
-            return normalize_url(str(r.url))
-    return None
+        return normalize_url(str(r.url)) if r.status_code < 400 and joined in squashed else None
 
-
-NEWS_FLAGS = {
-    "funding": r"\b(raises?|funding|series [a-e]|seed round|investment|valuation)\b",
-    "layoffs_or_cost_cuts": r"\b(layoffs?|lays off|job cuts|downsiz|cost[- ]cutting|shuts? down)\b",
-    "ai_activity": r"\b(ai|genai|llm|machine learning)\b",
-    "acquisition": r"\b(acquir|acquisition|merger|buys)\b",
-    "data_or_privacy": r"\b(data breach|leak|privacy|dpdp|regulator|rbi|sebi|penalt)\b",
-}
-
-
-async def news(client: httpx.AsyncClient, name: str) -> SignalResult:
-    url = f"https://news.google.com/rss/search?q={quote(chr(34) + name + chr(34))}&hl=en-IN&gl=IN&ceid=IN:en"
-    r = await client.get(url)
-    r.raise_for_status()
-    root = ET.fromstring(r.content)
-    items = []
-    for it in root.iter("item"):
-        title = it.findtext("title") or ""
-        if not _tokens(name) or not _tokens(name) <= _tokens(title):
-            continue
-        pub = it.findtext("pubDate")
-        try:
-            date = parsedate_to_datetime(pub).date().isoformat() if pub else None
-        except (TypeError, ValueError):
-            date = None
-        items.append({"title": clip(title, 160), "date": date, "link": it.findtext("link"),
-                      "source": (it.find("source").text if it.find("source") is not None else None)})
-    items.sort(key=lambda x: x["date"] or "", reverse=True)
-    items = items[:10]
-    flags = {k: sum(bool(re.search(rx, i["title"], re.I)) for i in items) for k, rx in NEWS_FLAGS.items()}
-    if not items:
-        return SignalResult("news", "http", False, url, error="no news headlines mention this company")
-    return SignalResult("news", "http", True, url, data={"headlines": items, "flags": {k: v for k, v in flags.items() if v}})
+    names = list(dict.fromkeys([joined, "-".join(words)]))
+    found = await asyncio.gather(*(try_one(f"{n}.{tld}") for n in names for tld in ("com", "in", "ai", "co", "io", "co.in")))
+    return next((u for u in found if u), None)
 
 
 async def hacker_news(client: httpx.AsyncClient, name: str, domain: str | None) -> SignalResult:

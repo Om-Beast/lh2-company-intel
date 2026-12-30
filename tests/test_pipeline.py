@@ -2,6 +2,7 @@
 
 import asyncio
 
+import pytest
 from sqlalchemy import func, select
 
 from app import db
@@ -16,7 +17,7 @@ def signals(jobs=5):
         SignalResult("knowledge", "http", True, "https://en.wikipedia.org/x", {"summary": "Acme is a fintech company in India"}),
         SignalResult("homepage", "browser", True, "https://acme.com", {"title": "Acme", "text_excerpt": "Books for small shops and traders"}),
         SignalResult("careers", "browser", True, "https://acme.com/careers", {"job_count": jobs}),
-        SignalResult("news", "http", True, "https://news.google.com", {"headlines": [{"title": "Acme raises a new round"}]}),
+        SignalResult("policy", "browser", True, "https://acme.com/terms", {"terms_says": ["Merchants own the records they enter."]}),
         SignalResult("hn", "http", True, None, {"stories_last_2y": 0}),
         SignalResult("github", "http", False, None, error="no GitHub link"),
     ]
@@ -181,3 +182,24 @@ async def test_a_database_from_an_older_version_is_upgraded():
         c.exec_driver_sql("ALTER TABLE verdicts DROP COLUMN rejected")
     db.reset_engine()
     assert (await run(sheet(("Acme", "acme.com"))))["succeeded"] == 1
+
+
+@pytest.mark.parametrize("text", ["null \x00 byte", "lone \ud800 surrogate", "emoji 🏥 हिन्दी \u202ertl"])
+async def test_odd_characters_on_a_page_do_not_break_the_row(text):
+    async def odd(n, w):
+        return "https://acme.com", [SignalResult("homepage", "browser", True, None, {"title": text, "text_excerpt": f"{text} hello"}), *signals()[2:]]
+
+    s = sheet(("Acme", "acme.com"))
+    await run(s, odd)
+    assert s.rows[0].values["status"] == "done"
+
+
+async def test_a_claimed_row_says_running_before_any_work_starts():
+    s, seen = sheet(("Acme", "acme.com")), []
+
+    async def look(n, w):
+        seen.append(s.rows[0].values["status"])
+        return await collect(n, w)
+
+    await run(s, look)
+    assert seen == ["running"]

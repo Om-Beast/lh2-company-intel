@@ -37,8 +37,8 @@ flowchart LR
   App -->|repository_dispatch| GH
   Cron[Every 3 hours] --> GH[GitHub Actions]
   GH --> P[Pipeline]
-  P --> B[Chromium: homepage, careers]
-  P --> H[Wikipedia, News, Hacker News, GitHub]
+  P --> B[Chromium: homepage, careers, terms and privacy policy]
+  P --> H[Wikipedia, Hacker News, GitHub]
   B --> DB[(Neon Postgres)]
   H --> DB
   DB --> L[LLM]
@@ -52,7 +52,7 @@ One Docker image does both jobs. On Render it serves the app. On GitHub Actions 
 | Task | Where |
 |---|---|
 | 1. Source | `app/sheets.py`. Every run reads the Sheet fresh, and reads it again before it stops. |
-| 2. Enrich | `app/signals/`. Six signals. The homepage and careers page use Playwright. |
+| 2. Enrich | `app/signals/`. Six signals. Three use Playwright: homepage, careers page, and the company's own terms and privacy policy, which say who owns the records. |
 | 3. Persist | `app/db.py`. Runs, signals, verdicts and every step, in Postgres. |
 | 4. Judge | `app/judge.py` |
 | 5. Sync back | `write_by_id` in `app/sheets.py`, with a service account |
@@ -81,13 +81,15 @@ Website text is treated as data. If a page contains text aimed at AI tools, the 
 | Problem | What happens |
 |---|---|
 | Site is down, slow, empty or shows a bot check | That signal is stored as failed with the reason. The others carry on. Bot checks are never bypassed. |
+| `robots.txt` says no | The page is not read, and the signal says why. |
+| The model returns a small format slip (`null`, `"80%"`) | Fixed if the meaning is clear. Anything else is asked again. |
 | One company crashes | Only its row shows `error`, and the next run retries it. |
 | LLM limit reached | It moves to another free model. If all are used up, the row is `pending_llm` and the next run retries it. |
 | Two runs at once | A lease in Postgres lets one work. If that machine dies, the lease expires after 3 minutes. |
 | Someone sorts, edits or deletes rows mid-run | Results are matched by row id at the moment of writing. An edited row is judged again. |
 | The same company twice | Matched by domain and marked `duplicate of row N`. |
 
-Each of these has a test. There are 73, and CI runs them on SQLite and on real Postgres.
+Each of these has a test, and CI runs them all on SQLite and on real Postgres.
 
 ### What broke in my first version
 
@@ -98,6 +100,7 @@ All its tests passed, and it was still wrong. I wrote failing tests for what thi
 - Rows that failed were not retried, although I had written that they were.
 - A claim only needed a valid signal id, so an invented fact with "S1" next to it was accepted.
 - A search that found nothing raised confidence.
+- I read Google News and DuckDuckGo. The first allows its feed only for personal use and the second blocks bots, so both are gone. The company's own terms replaced them, because that is where data rights are written.
 - I used a Postgres advisory lock. Neon's default connection goes through a pooler, where that lock is not reliable.
 
 ## Evaluation
@@ -124,7 +127,7 @@ What I learned from the misses: TODO. Twelve companies is a small set, so this s
 
 ## What I would change next
 
-1. Read the company's terms and privacy policy as a signal. That is where data rights are actually written.
+1. Read longer legal pages in full. Today the agent keeps at most five sentences about data rights from each page, found by keywords.
 2. Score against real outcomes: which companies agreed to a call, and which signed.
 3. A queue with one job per company, so 1,000 companies run side by side.
 4. An always-on worker, so a new row takes seconds.

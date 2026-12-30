@@ -13,7 +13,7 @@ from app.signals import SIGNAL_IDS
 from app.signals.base import is_informative
 
 SOURCES = {"homepage": "Homepage", "careers": "Careers page", "knowledge": "Wikipedia and Wikidata",
-           "news": "Google News", "hn": "Hacker News", "github": "GitHub"}
+           "policy": "Terms and privacy policy", "hn": "Hacker News", "github": "GitHub"}
 SOURCE_BY_ID = {SIGNAL_IDS[k]: v for k, v in SOURCES.items()}
 FIT_RANK = {"strong": 0, "moderate": 1, "weak": 2, "unknown": 3}
 # data type -> (short name, css class, icon path)
@@ -231,7 +231,7 @@ def xray_data(comps: list[dict]) -> list[dict]:
 
 
 def plain_reason(text: str) -> str:
-    names = {"S1": "the homepage", "S2": "the careers page", "S3": "Wikipedia or Wikidata", "S4": "the news", "S5": "Hacker News", "S6": "GitHub"}
+    names = {"S1": "the homepage", "S2": "the careers page", "S3": "Wikipedia or Wikidata", "S4": "the terms or privacy policy", "S5": "Hacker News", "S6": "GitHub"}
     for sid, name in names.items():
         text = text.replace(sid, name)
     return text
@@ -307,9 +307,9 @@ def dashboard(comps: list[dict], runs: list[dict]) -> str:
 TRACK_JS = """
 const id=document.querySelector('[data-id]').dataset.id,ol=document.getElementById('steps'),head=document.getElementById('head'),note=document.getElementById('note');
 const S=[['queued','Added to the Google Sheet'],['started','Machine and browser are up'],['knowledge','Wikipedia and Wikidata'],['homepage','Homepage, in a real browser'],
-['news','Google News'],['hn','Hacker News'],['github','GitHub'],['careers','Careers page, in a real browser'],['stored','Everything saved to Postgres'],
+['hn','Hacker News'],['github','GitHub'],['careers','Careers page, in a real browser'],['policy','Terms and privacy policy'],['stored','Everything saved to Postgres'],
 ['judging','The model reads the evidence'],['checked','Code checks every claim'],['done','Written back to the Sheet']];
-const el=(c,x)=>{const n=document.createElement('span');n.className=c;if(x!=null)n.textContent=x;return n};let last='';
+const el=(c,x)=>{const n=document.createElement('span');n.className=c;if(x!=null)n.textContent=x;return n};let last='';const t0=Date.now();
 async function tick(){let j;try{j=await(await fetch('/api/track/'+id)).json()}catch(_){return setTimeout(tick,4000)}
 const by={};j.events.forEach(x=>by[x.stage]=x);const bad=by.duplicate||by.error||(by.waiting&&!by.checked?by.waiting:null);
 let next=S.findIndex(([k])=>!by[k]);const sig=JSON.stringify(j.events);
@@ -317,6 +317,7 @@ if(sig!==last){last=sig;ol.replaceChildren(...S.map(([k,t],n)=>{const x=by[k],li
 li.append(el('k',x?(x.ok?'✓':'–'):''),el('',t),el('d',x?(x.detail||''):''));return li}))}
 if(bad){head.textContent=by.duplicate?'This company is already in the Sheet':'This one did not finish';note.textContent=bad.detail;return}
 if(by.done&&j.key){head.textContent='Done';location.replace('/company/'+encodeURIComponent(j.key));return}
+if(!by.started&&Date.now()-t0>4*6e4)note.textContent='GitHub is taking longer than usual to start a machine. The company is safe in the Sheet, so you can leave this page. The next scheduled run will pick it up.';
 setTimeout(tick,2500)}tick();
 """
 

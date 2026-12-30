@@ -15,6 +15,15 @@ from app.config import settings
 on_signal: ContextVar[Callable[[SignalResult], None] | None] = ContextVar("on_signal", default=None)
 
 
+def scrub(x: Any) -> Any:
+    """Postgres refuses NUL bytes and broken surrogates, and real pages contain both."""
+    if isinstance(x, str):
+        return x.replace("\x00", "").encode("utf-8", "ignore").decode()
+    if isinstance(x, dict):
+        return {k: scrub(v) for k, v in x.items()}
+    return [scrub(v) for v in x] if isinstance(x, list) else x
+
+
 @dataclass
 class SignalResult:
     source: str
@@ -26,7 +35,7 @@ class SignalResult:
     duration_ms: int = 0
 
     def to_row(self) -> dict[str, Any]:
-        return asdict(self)
+        return scrub(asdict(self))
 
 
 async def guarded(
@@ -74,7 +83,7 @@ def is_informative(row: dict[str, Any]) -> bool:
     checks = {
         "homepage": lambda: bool(d.get("text_excerpt") or d.get("description")),
         "careers": lambda: bool(d.get("job_count") or d.get("says_no_openings")),
-        "news": lambda: bool(d.get("headlines")),
+        "policy": lambda: bool(d.get("terms_says") or d.get("privacy_says")),
         "hn": lambda: bool(d.get("stories_last_2y")),
         "github": lambda: bool(d.get("public_repos")),
     }

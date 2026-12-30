@@ -7,6 +7,8 @@ import json
 import os
 from dataclasses import dataclass, field
 
+BOT_NAME = "data-partner-agent"
+
 
 def _env(name: str, default: str = "") -> str:
     return os.environ.get(name, default).strip()
@@ -61,9 +63,10 @@ class Settings:
     github_dispatch_token: str = field(default_factory=lambda: _env("GITHUB_DISPATCH_TOKEN"))
     github_token: str = field(default_factory=lambda: _env("GITHUB_TOKEN"))  # optional, raises GitHub API limits
 
+    # Says plainly who is calling and where to complain, which Wikimedia also asks for.
     user_agent: str = (
-        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
-        "Chrome/131.0 Safari/537.36 LH2-company-intel/1.0"
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36 "
+        f"{BOT_NAME}/1.0 (+https://github.com/Om-Beast/lh2-company-intel)"
     )
 
     def service_account_info(self) -> dict:

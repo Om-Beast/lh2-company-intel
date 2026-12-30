@@ -10,7 +10,7 @@ from app import judge as J
 TEXTS = {
     "S1": "title: Acme\ntext_excerpt: Trusted by 2,000 clinics to manage patient records across India",
     "S3": "founded_year: 2008\nemployees: 600\nsummary: Acme is a health company",
-    "S4": "headlines: title: Acme raises $60 million, date: 2026-11-02",
+    "S4": "terms_says: Clinics own the records they upload to Acme.",
 }
 
 
@@ -96,7 +96,7 @@ def test_page_text_cannot_break_out_of_its_signal_block():
     assert ev.prompt.count("</signal>") == 1 and ev.injected == ["S1"]
 
 
-TWO = [row("homepage", text_excerpt="Acme manages patient records"), row("news", headlines=[{"title": "Acme raises money"}])]
+TWO = [row("homepage", text_excerpt="Acme manages patient records"), row("policy", terms_says=["Clinics own the records they upload."])]
 
 
 async def test_text_aimed_at_the_ai_is_flagged_and_caps_confidence():
@@ -170,3 +170,33 @@ async def test_groq_client_reads_limits_and_drops_unsupported_options(monkeypatc
 
 def test_reset_header_formats():
     assert J._seconds("7.66s") == 7.66 and J._seconds("120ms") == 0.12 and J._seconds("2m59.5s") == 179.5 and J._seconds("30") == 30
+
+
+@pytest.mark.parametrize("odd", [
+    {"evidence": None}, {"gaps": None}, {"risks": "one risk"}, {"counter_evidence": ["just text"]}, {"contact_role": None},
+    {"confidence": "0.6"}, {"confidence": 60}, {"confidence": "60%"}, {"confidence": "medium"}, {"fit": "Moderate fit"},
+    {"follow_up_question": None}, {"summary": None}, {"likely_data_assets": [{"name": "x"}]},
+    {"evidence": [{"claim": "c", "signal": "S1", "quote": None}]},
+])
+async def test_small_format_slips_do_not_cost_a_second_call(odd, monkeypatch):
+    base = {"fit": "moderate", "confidence": 0.6, "summary": "s", "follow_up_question": "q",
+            "evidence": [claim("Manages records", "S1", "Acme manages patient records")]}
+
+    async def fake(client, model, system, user):
+        return J.LLMReply("```json\n" + json.dumps(base | odd) + "\n```", "x", 1)
+
+    monkeypatch.setitem(J.PROVIDERS, "x", fake)
+    res = await J.judge(None, "Acme", None, TWO, pool=J.Pool(["x:a"]))
+    assert res.calls == 1 and res.verdict.confidence <= 0.6 and res.verdict.follow_up_question
+
+
+def test_a_fit_label_we_do_not_know_is_still_refused():
+    with pytest.raises(ValueError):
+        verdict(fit="excellent")
+
+
+def test_the_longest_prompt_fits_a_free_minute():
+    rows = [row(s, text_excerpt="x " * 9000, headline="y " * 9000) for s in ("homepage", "careers", "knowledge", "policy", "hn", "github")]
+    prompt = J.build_evidence("A" * 80, "https://a.com", rows).prompt
+    system = max(len(p.format(fit=J.FIT_DEFINITION)) for p in J.PROMPTS.values())
+    assert (len(prompt) + system) / 4 + 2400 < 7400  # Groq free: 8,000 tokens a minute, counted at 4 characters each

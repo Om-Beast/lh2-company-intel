@@ -2,7 +2,7 @@
 #   API (Render):           uvicorn app.main:app   (default CMD)
 #   Pipeline (GH Actions):  python -m app.pipeline --trigger schedule
 # The official Playwright image already contains Chromium and its system libraries.
-FROM mcr.microsoft.com/playwright/python:v1.49.0-noble
+FROM mcr.microsoft.com/playwright/python:v1.57.0-noble
 
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1
 WORKDIR /app

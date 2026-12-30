@@ -61,11 +61,10 @@ def make_collector(browser: bsig.Browser | None, client: httpx.AsyncClient) -> C
         domain = normalize_domain(website)
 
         tasks: list[Awaitable[SignalResult]] = [
-            guarded("news", "http", lambda: web.news(client, name), 25),
             guarded("hn", "http", lambda: web.hacker_news(client, name, domain), 20),
         ]
         if website and browser:
-            tasks.insert(0, guarded("homepage", "browser", lambda: bsig.homepage(browser, website), t))
+            tasks.insert(0, guarded("homepage", "browser", lambda: bsig.homepage(browser, client, website), t))
         elif website:
             tasks.insert(0, guarded("homepage", "http", lambda: _homepage_http(client, website), 25))
         results = list(await asyncio.gather(*tasks))
@@ -80,7 +79,9 @@ def make_collector(browser: bsig.Browser | None, client: httpx.AsyncClient) -> C
         if website and browser:
             follow.append(guarded("careers", "browser",
                                   lambda: bsig.careers(browser, client, website, links.get("careers")), t + 10))
+            follow.append(guarded("policy", "browser", lambda: bsig.policy(browser, client, website, links), 2 * t))
         else:
+            follow.append(asyncio.sleep(0, SignalResult("policy", "browser", False, None, error="skipped: needs the browser and a website")))
             follow.append(asyncio.sleep(0, SignalResult("careers", "browser", False, None,
                                                         error="skipped: needs the browser and a website")))
         results += list(await asyncio.gather(*follow))
@@ -179,8 +180,10 @@ async def process_row(row: SheetRow, run_id: int, collect: Collector, client: ht
         return {**base, "status": f"error: {type(e).__name__}: {clip(str(e), 120)}"}
 
 
-def plan(sheet: SheetLike, finished: set[tuple[str, str]], run_id: int | None = None) -> list[SheetRow]:
-    """Read the Sheet fresh, give new rows an id, mark duplicates, return the rows that need work."""
+def plan(sheet: SheetLike, finished: set[tuple[str, str]], limit: int, run_id: int | None = None) -> list[SheetRow]:
+    """Read the Sheet fresh, give new rows an id, mark duplicates, claim the rows that need work.
+
+    Everything goes back in one write right after the read, before anyone can move the rows."""
     rows, now = [r for r in sheet.read_rows() if r.company], datetime.now(UTC)
     updates: dict[int, dict[str, str]] = {}
     ids: set[str] = set()
@@ -202,8 +205,9 @@ def plan(sheet: SheetLike, finished: set[tuple[str, str]], run_id: int | None = 
             if r.status != (label := f"duplicate of row {first}"):
                 updates.setdefault(r.row_number, {})["status"] = label
                 db.emit(run_id, r.row_id, r.company, "duplicate", f"already in row {first}", ok=False)
-        elif (r.row_id, input_hash(r.company, r.website)) not in finished:
+        elif len(todo) < limit and (r.row_id, input_hash(r.company, r.website)) not in finished:
             todo.append(r)
+            updates.setdefault(r.row_number, {})["status"] = "running"
     sheet.write_rows(updates)
     return todo
 
@@ -242,13 +246,12 @@ async def run_pipeline(trigger: str = "manual", sheet: SheetLike | None = None, 
 
             # Keep draining until a fresh read finds nothing new, so rows added mid-run are not left waiting.
             while stats.processed < limit and time.monotonic() < stop_at:
-                batch = plan(sheet, finished, rid)[: min(settings.batch_size, limit - stats.processed)]
+                batch = plan(sheet, finished, min(settings.batch_size, limit - stats.processed), rid)
                 if not batch:
                     break
                 if collect is None:
                     browser = await stack.enter_async_context(bsig.Browser()) if settings.use_browser else None
                     collect = make_collector(browser, client)
-                sheet.write_rows({r.row_number: {"status": "running"} for r in batch})
                 finished |= {(r.row_id, input_hash(r.company, r.website)) for r in batch}
                 await asyncio.gather(*(one(r) for r in batch))
                 stats.processed += len(batch)

@@ -6,16 +6,16 @@ def _s(ok=True, **data):
 
 
 def test_first_run():
-    assert detect_changes({}, {"news": _s()}) == ["first run"]
+    assert detect_changes({}, {"policy": _s()}) == ["first run"]
 
 
-def test_detects_jobs_news_and_fit_changes():
-    prev = {"careers": _s(job_count=4), "news": _s(headlines=[{"title": "Old"}]), "homepage": _s(title="A")}
-    now = {"careers": _s(job_count=9), "news": _s(headlines=[{"title": "Acme raises Series B"}, {"title": "Old"}]),
+def test_detects_jobs_policy_and_fit_changes():
+    prev = {"careers": _s(job_count=4), "policy": _s(terms_says=["You own your data."]), "homepage": _s(title="A")}
+    now = {"careers": _s(job_count=9), "policy": _s(terms_says=["We may license anonymised data."]),
            "homepage": _s(title="A")}
     out = detect_changes(prev, now, "moderate", "strong")
     assert "open roles 4 → 9" in out
-    assert any(x.startswith("1 new headline") for x in out)
+    assert "terms or privacy policy changed" in out
     assert "fit moderate → strong" in out
 
 

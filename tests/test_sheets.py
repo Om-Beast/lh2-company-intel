@@ -29,7 +29,8 @@ class FakeWorksheet:
             r += [""] * (col - len(r))
             r[col - 1] = d["values"][0][0]
 
-    def append_row(self, values, value_input_option, table_range):
+    def append_row(self, values, value_input_option, insert_data_option, table_range):
+        assert insert_data_option == "INSERT_ROWS"
         self.grid.append(list(values))
 
 
