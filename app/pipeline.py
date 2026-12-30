@@ -153,6 +153,7 @@ async def process_row(row: SheetRow, run_id: int, collect: Collector, client: ht
                 "evidence": [c.model_dump() for c in v.evidence],
                 "counter_evidence": [c.model_dump() for c in v.counter_evidence],
                 "risks": v.risks, "follow_up_question": v.follow_up_question, "contact_role": v.contact_role,
+                "scores": v.scores,
                 "changes": changes, "model": jr.model, "prompt_version": prompt_version or settings.prompt_version,
             })
         urls = {SIGNAL_IDS[r["source"]]: r["url"] for r in rows if r["ok"] and r.get("url")}
@@ -164,6 +165,7 @@ async def process_row(row: SheetRow, run_id: int, collect: Collector, client: ht
             "status": "done" if website else "done (website not found)",
             "fit": v.fit,
             "confidence": f"{v.confidence:.2f}  ({ok_n}/{len(rows)} signals)",
+            "scores": " · ".join(f"{k.replace('_', ' ')} {n}/5" for k, n in v.scores.items()),
             "likely_data_assets": "\n".join(f"• {a}" for a in v.likely_data_assets),
             "why": v.summary,
             "evidence": _fmt_claims(v.evidence, urls)

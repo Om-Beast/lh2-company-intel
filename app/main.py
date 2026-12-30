@@ -177,6 +177,7 @@ def company_page(key: str) -> str:
 <p>{_e(c['website'])} · confidence {v.get('confidence', 0):.2f} (LLM said {v.get('llm_confidence') or 0:.2f},
 evidence cap {v.get('confidence_cap') or 0:.2f}) · {_e(v.get('model'))} · prompt {_e(v.get('prompt_version'))}</p></header>
 <main><p><b>Why:</b> {_e(v.get('summary'))}</p>
+<p><b>Factor scores:</b> {' · '.join(f"{_e(k.replace('_', ' '))} {n}/5" for k, n in (v.get('scores') or {}).items())}</p>
 <p><b>Likely data assets:</b> {'; '.join(_e(a) for a in v.get('data_assets') or [])}</p>
 <h2>Evidence</h2><ul>{ev}</ul><h2>Against</h2><ul>{ce}</ul>
 <p><b>Risks:</b> {'; '.join(_e(r) for r in v.get('risks') or [])}</p>

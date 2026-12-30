@@ -98,6 +98,7 @@ verdicts = Table(
     Column("risks", JSON),
     Column("follow_up_question", Text),
     Column("contact_role", String(120)),
+    Column("scores", JSON),
     Column("changes", JSON),
     Column("model", String(120)),
     Column("prompt_version", String(20)),

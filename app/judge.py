@@ -22,6 +22,7 @@ from app.signals import SIGNAL_IDS
 from app.util import clip
 
 Fit = Literal["strong", "moderate", "weak", "unknown"]
+FACTORS = ("vertical", "data_depth", "rights", "openness", "reachability")
 
 
 class Claim(BaseModel):
@@ -45,6 +46,19 @@ class Verdict(BaseModel):
     risks: list[str] = Field(default_factory=list)
     follow_up_question: str
     contact_role: str = ""
+    # 1-5 per factor of the fit definition; makes the reasoning inspectable, not just the final label
+    scores: dict[str, int] = Field(default_factory=dict)
+
+    @field_validator("scores", mode="before")
+    @classmethod
+    def _scores(cls, v) -> dict[str, int]:
+        out = {}
+        for k in FACTORS:
+            try:
+                out[k] = max(1, min(5, int(round(float((v or {}).get(k))))))
+            except (TypeError, ValueError):
+                continue
+        return out
 
     @field_validator("fit", mode="before")
     @classmethod
@@ -96,9 +110,12 @@ Rules:
 - follow_up_question: ONE question the caller should ask that would most change the verdict.
 - contact_role: who to approach first (e.g. "CTO", "Head of Data", "Founder/CEO").
 - summary: 1-2 sentences, the call and the main reason.
+- scores: rate each of the five factors 1 (bad) to 5 (great). The fit must follow from them:
+  strong needs vertical >= 4, data_depth >= 3 and rights >= 3.
 
 Return ONLY a JSON object with exactly these keys:
 {{"fit": "strong|moderate|weak|unknown", "confidence": 0.0-1.0, "summary": "...",
+  "scores": {{"vertical": 1-5, "data_depth": 1-5, "rights": 1-5, "openness": 1-5, "reachability": 1-5}},
   "likely_data_assets": ["..."], "evidence": [{{"claim": "...", "signal": "S1"}}],
   "counter_evidence": [{{"claim": "...", "signal": "S4"}}], "risks": ["..."],
   "follow_up_question": "...", "contact_role": "..."}}""",
@@ -134,6 +151,11 @@ def ground(v: Verdict, ok_ids: set[str]) -> tuple[Verdict, float, float]:
         cap = min(cap, 0.45)  # a verdict resting on one source is a hunch, not a finding
     if not v.evidence and v.fit != "unknown":
         cap = min(cap, 0.3)
+    s = v.scores
+    if v.fit == "strong" and s and (s.get("vertical", 5) < 4 or s.get("data_depth", 5) < 3 or s.get("rights", 5) < 3):
+        # The label and its own factor scores disagree: keep the call, but trust it less and say so.
+        cap = min(cap, 0.5)
+        v.risks = ["Fit label is stronger than its factor scores; verify on the call."] + v.risks
     if len(ok_ids) < 2:
         v.fit = "unknown"
         v.risks = ["Too few signals succeeded to judge."] + v.risks
@@ -214,6 +236,7 @@ async def _mock(client: httpx.AsyncClient, system: str, user: str) -> LLMReply:
         "evidence": [{"claim": "signal present", "signal": s} for s in ids[:3]],
         "counter_evidence": [{"claim": "mock run", "signal": ids[-1]}] if ids else [],
         "risks": ["mock provider"], "follow_up_question": "(mock) What data do you own?", "contact_role": "CTO",
+        "scores": {"vertical": 3, "data_depth": 3, "rights": 3, "openness": 3, "reachability": 3},
     }
     return LLMReply(json.dumps(body), "mock", 0)
 

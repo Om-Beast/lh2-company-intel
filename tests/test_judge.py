@@ -36,6 +36,17 @@ def test_fewer_than_two_signals_forces_unknown():
     assert v.fit == "unknown" and v.confidence <= 0.3
 
 
+def test_scores_are_clamped_and_unknown_keys_dropped():
+    v = _v(scores={"vertical": 9, "rights": "2", "data_depth": None, "made_up": 4})
+    assert v.scores == {"vertical": 5, "rights": 2}
+
+
+def test_strong_label_contradicting_its_scores_is_trusted_less():
+    v, _, cap = J.ground(_v(scores={"vertical": 2, "data_depth": 4, "rights": 4}), ok_ids={"S1", "S2", "S3", "S4", "S5"})
+    assert cap == 0.5 and v.confidence == 0.5
+    assert v.risks[0].startswith("Fit label is stronger")
+
+
 def test_signal_ids_are_normalized():
     v = _v(evidence=[{"claim": "a", "signal": "[s3] knowledge"}])
     assert v.evidence[0].signal == "S3"

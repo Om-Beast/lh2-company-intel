@@ -16,6 +16,7 @@ OUTPUT_COLS = [
     "status",
     "fit",
     "confidence",
+    "scores",
     "likely_data_assets",
     "why",
     "evidence",

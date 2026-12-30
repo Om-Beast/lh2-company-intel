@@ -112,6 +112,9 @@ The LLM proposes, the code decides. After every LLM reply:
 - A verdict citing fewer than 2 distinct signals is capped at 0.45. With no supporting evidence, at 0.30.
 - **Fewer than 2 working signals → `unknown`, and the LLM is not called at all** (saves free quota, no guessing).
 - The prompt asks for **counter-evidence** every time, so each verdict shows what argues against it.
+- The LLM also scores each of the five factors 1–5. If it labels a company `strong` while its own scores
+  say the vertical, data depth or rights are weak, the code keeps the label but caps confidence at 0.50 and
+  adds a risk: "verify on the call". The Sheet shows the scores, so any reader can see why a call was made.
 
 The dashboard shows both numbers for every company (what the LLM said, and the cap), so you can see
 the rules working. All of this is unit-tested (`tests/test_judge.py`).
@@ -154,7 +157,7 @@ cp .env.example .env        # fill in the values
 pip install -r requirements-dev.txt && playwright install chromium
 python -m app.pipeline --trigger manual
 uvicorn app.main:app --reload   # dashboard on http://localhost:8000
-pytest -q                       # 28 tests, no network or keys needed
+pytest -q                       # 30 tests, no network or keys needed
 ```
 Or with Docker and a local Postgres: `docker compose up --build`, then `docker compose run --rm pipeline`.
 
@@ -171,7 +174,7 @@ Or with Docker and a local Postgres: `docker compose up --build`, then `docker c
 
 ## 6. GitHub workflows
 
-- **`ci.yml`** on every push and PR: `ruff` lint, `pytest` (28 tests with an in-memory Sheet, SQLite and a mock LLM),
+- **`ci.yml`** on every push and PR: `ruff` lint, `pytest` (30 tests with an in-memory Sheet, SQLite and a mock LLM),
   `docker build`, and a check that the image starts.
 - **`pipeline.yml`** starts the pipeline with nobody clicking: every 3 hours (cron), on `repository_dispatch`
   from the API or the Sheet trigger, or by hand.
