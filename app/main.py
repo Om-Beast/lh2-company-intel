@@ -118,3 +118,8 @@ def company_page(key: str) -> str:
     if not d:
         raise HTTPException(404, "unknown company")
     return ui.company(d)
+
+
+@app.get("/brief", response_class=HTMLResponse)
+def brief_page() -> str:
+    return ui.brief(db.latest_verdicts(), db.list_runs(8), db.signal_health())

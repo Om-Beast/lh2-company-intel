@@ -9,7 +9,8 @@ on demand through an API, or seconds after someone adds a row.
 
 > **Try it:** add a company name (website optional) to a new row in the Sheet. Within a couple of
 > minutes the row fills in with a fit, a confidence, the likely data assets, the evidence behind the call
-> and the first question to ask on a call. The live dashboard shows the same verdicts plus every signal.
+> and the first question to ask on a call. The live dashboard shows the same verdicts plus every signal,
+> and `/brief` turns them into a ranked call list a founder can act on.
 
 ---
 
@@ -164,7 +165,8 @@ Or with Docker and a local Postgres: `docker compose up --build`, then `docker c
 ### API
 | Method | Path | |
 |---|---|---|
-| GET | `/` | Dashboard: latest verdicts and recent runs |
+| GET | `/` | Dashboard: prospects (best first), KPIs, signal health, recent runs |
+| GET | `/brief` | **Founder brief**: who to call, in what order, what to ask first, what changed, what needs a human. Printable |
 | GET | `/company/{domain}` | One company: verdict, evidence, every signal, history |
 | GET | `/api/companies`, `/api/companies/{domain}` | Same as JSON |
 | GET | `/api/runs`, `/api/runs/{id}` | Run history with per-signal pass/fail and LLM usage |

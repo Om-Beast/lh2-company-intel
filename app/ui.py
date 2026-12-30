@@ -88,6 +88,8 @@ footer{margin-top:40px;color:var(--muted);font-size:12px;text-align:center}
 @keyframes ring{from{stroke-dashoffset:var(--c)}}
 @keyframes flow{from{background-position:100% 0}to{background-position:0 0}}
 @keyframes pulse{70%{box-shadow:0 0 0 8px rgba(34,211,238,0)}100%{box-shadow:0 0 0 0 rgba(34,211,238,0)}}
+@media print{body{background:#fff;color:#111}body:before{display:none}.card{background:#fff;border-color:#ddd;animation:none}
+.links,.filters,.flow{display:none}.muted,.why{color:#555}.ask{color:#111}.chip{color:#3b2db0}}
 @media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
 """
 
@@ -142,7 +144,7 @@ def page(title: str, body: str, refresh: bool = False) -> str:
 def header(sub: str) -> str:
     return (f"<div class='top'><div class='brand'><div class='logo'>DP</div><div><h1>Data-Partner Intelligence</h1>"
             f"<div class='sub'>{sub}</div></div></div><div class='links'><a href='/'>Dashboard</a>"
-            "<a href='/api/companies'>API</a><a href='/api/runs'>Runs</a><a href='/docs'>Docs</a></div></div>")
+            "<a href='/brief'>Founder brief</a><a href='/api/companies'>API</a><a href='/api/runs'>Runs</a><a href='/docs'>Docs</a></div></div>")
 
 
 FLOW = [("Google Sheet", "source"), ("Playwright", "S1–S2 browser"), ("Public APIs", "S3–S6"),
@@ -281,3 +283,51 @@ def company(d: dict) -> str:
         + f"{sig_cards}</div>"
     )
     return page(f"{c['name']} · Data-Partner Intelligence", body)
+
+
+def brief(comps: list[dict], runs: list[dict], health: dict[str, dict[str, int]]) -> str:
+    """The page a founder reads on Monday: who to call, in what order, what to ask, what changed."""
+    comps = sorted(comps, key=lambda c: (FIT_RANK.get(c["fit"], 9), -(c["confidence"] or 0)))
+    calls = [c for c in comps if c["fit"] in ("strong", "moderate")]
+    weak = [c for c in comps if c["fit"] == "weak"]
+    unknown = [c for c in comps if c["fit"] == "unknown"]
+    moved = [c for c in comps if c.get("changes") and not set(c["changes"]) <= {"first run", "no material change"}]
+    ok = sum(h["ok"] for h in health.values())
+    tot = sum(h["total"] for h in health.values())
+    strong_n = sum(c["fit"] == "strong" for c in comps)
+    today = datetime.now(UTC).strftime("%d %b %Y")
+
+    rows = "".join(
+        f"<tr><td class='muted'>{i}</td><td><a href='/company/{e(c['key'])}'><b>{e(c['name'])}</b></a>"
+        f"<div class='muted' style='font-size:12px'>{e((c.get('website') or c['key']).replace('https://', ''))}</div></td>"
+        f"<td><span class='pill {e(c['fit'])}' style='margin-left:0'>{e(c['fit'])}</span>"
+        f"<div class='muted' style='font-size:12px;margin-top:4px'>{c['confidence']:.2f}</div></td>"
+        f"<td>{e(c.get('summary'))}<div class='chips' style='margin-top:6px'>"
+        f"{''.join(f'<span class=chip>{e(a)}</span>' for a in (c.get('data_assets') or [])[:2])}</div></td>"
+        f"<td>{e(c.get('contact_role') or '—')}</td><td class='ask' style='border:0;padding:10px'>{e(c.get('follow_up_question'))}</td></tr>"
+        for i, c in enumerate(calls, 1)
+    ) or "<tr><td colspan=6 class='muted'>No strong or moderate partners yet.</td></tr>"
+    moved_html = "".join(
+        f"<li><a href='/company/{e(c['key'])}'><b>{e(c['name'])}</b></a> · {e('; '.join(c['changes']))}</li>" for c in moved
+    ) or "<li class='muted'>Nothing material changed since the last check.</li>"
+    attention = "".join(
+        f"<li><a href='/company/{e(c['key'])}'><b>{e(c['name'])}</b></a> · too little public evidence; "
+        "add its website in the Sheet or check it by hand</li>" for c in unknown
+    ) or "<li class='muted'>None.</li>"
+    skip = ", ".join(e(c["name"]) for c in weak) or "none"
+    lead = (f"{len(comps)} companies screened, <span class='grad'>{strong_n} strong data partner"
+            f"{'s' if strong_n != 1 else ''}</span>. Call them in the order below; each row says what to ask first.")
+    body = (
+        header(f"Founder brief · {today}")
+        + f"<div class='card'><div style='font-size:20px;font-weight:650;letter-spacing:-.01em'>{lead}</div>"
+        + f"<div class='muted' style='margin-top:6px'>Skip for now: {skip}. Pipeline health: {(ok / tot * 100) if tot else 0:.0f}% "
+        + f"of signals succeeded across the last {len(runs)} run{'s' if len(runs) != 1 else ''}.</div></div>"
+        + "<h2>Call list</h2><div class='card' style='padding:6px 8px'><table><tr><th>#</th><th>Company</th><th>Fit</th>"
+        + f"<th>Why</th><th>Contact</th><th>Ask first</th></tr>{rows}</table></div>"
+        + "<div class='grid two' style='margin-top:14px'>"
+        + f"<div class='card'><h2 style='margin-top:0'>What changed</h2><ul style='margin:0;padding-left:18px'>{moved_html}</ul></div>"
+        + f"<div class='card'><h2 style='margin-top:0'>Needs a human</h2><ul style='margin:0;padding-left:18px'>{attention}</ul></div>"
+        + "</div><p class='muted' style='font-size:12px'>Fit = how likely the company owns licensable data LH2 can turn "
+        + "into training data, and how reachable a partnership is. Confidence is capped by how much independent evidence exists.</p>"
+    )
+    return page(f"Founder brief · {today}", body)
