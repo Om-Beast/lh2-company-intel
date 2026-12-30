@@ -4,11 +4,11 @@ Put a company in a Google Sheet. The agent reads public evidence about it, decid
 
 | | |
 |---|---|
-| Live app | TODO |
+| Live app | https://lh2-company-intel.onrender.com |
 | Google Sheet (anyone can edit) | https://docs.google.com/spreadsheets/d/1m0LSlSzb1htY6Td7YG5wk_qpZ3anPRsGc_niOJOdgr4/edit |
-| Demo video | TODO |
+| Demo video | linked in my submission email |
 
-**Try it:** type a company into the box on the live app, or add a row to the Sheet. You can watch every step. A new row takes about TODO minutes, most of it GitHub starting a machine for the browser. The app is on a free host, so its first page load can take a minute.
+**Try it:** type a company into the box on the live app, or add a row to the Sheet. You can watch every step. A new row takes about three minutes, most of it GitHub starting a machine for the browser. The app is on a free host, so its first page load can take a minute.
 
 ## What "fit" means
 
