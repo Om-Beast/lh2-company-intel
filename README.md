@@ -5,7 +5,7 @@ Put a company in a Google Sheet. The agent reads public evidence about it, decid
 | | |
 |---|---|
 | Live app | TODO |
-| Google Sheet (anyone can edit) | TODO |
+| Google Sheet (anyone can edit) | https://docs.google.com/spreadsheets/d/1m0LSlSzb1htY6Td7YG5wk_qpZ3anPRsGc_niOJOdgr4/edit |
 | Demo video | TODO |
 
 **Try it:** type a company into the box on the live app, or add a row to the Sheet. You can watch every step. A new row takes about TODO minutes, most of it GitHub starting a machine for the browser. The app is on a free host, so its first page load can take a minute.
@@ -107,12 +107,14 @@ All its tests passed, and it was still wrong. I wrote failing tests for what thi
 
 `eval/companies.csv` has 12 companies with my label and reason, including one invented name that must come back unknown. The labels were fixed before the scored runs.
 
-| | Exact match | One level off | Miss | Claims with an untraceable number |
-|---|---|---|---|---|
-| v1: plain prompt, no quote check | TODO | TODO | TODO | TODO |
-| v2: quotes required and checked | TODO | TODO | TODO | TODO |
+`eval/run_eval.py` scores a prompt version against those labels and counts claims with numbers that are not in the
+source. `.github/workflows/eval.yml` runs it for `v1` (plain prompt, no quote check) and `v2` (quotes required and
+checked).
 
-What I learned from the misses: TODO. Twelve companies is a small set, so this shows direction, not accuracy.
+**I have not run the scored comparison yet.** I finished the agent close to the deadline and spent the remaining time
+making the live run work rather than publishing numbers I had not checked. The harness and the labels are in the repo,
+the run takes about twenty minutes on the free LLM limits, and I would rather show you a real number later than a
+rushed one now.
 
 ## Why these tools
 
