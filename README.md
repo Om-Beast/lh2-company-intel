@@ -210,7 +210,7 @@ What I learned from the misses: _fill in after the run_.
 
 - A job queue (one message per company) instead of a batch, so 1,000 companies run in parallel workers.
 - Cache signals for 24 hours, and re-fetch only those that change often (careers, news).
-- A larger labelled set built with LH2's GTM team, and per-factor scores so disagreements are easy to debug.
+- A larger labelled set built with LH2's GTM team, scored per factor, to tune the rubric against real deal outcomes.
 - Contact discovery for the suggested role, and push strong fits straight into the CRM.
 - Paid hosting (Cloud Run) to remove the cold start.
 
